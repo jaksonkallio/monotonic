@@ -217,6 +217,10 @@ func (p *StreamProjector[Tx, E]) initialGlobalCounter(ctx context.Context) (uint
 			return 0, fmt.Errorf("read stream head for projector %q: %w", p.name, err)
 		}
 
+		if head < 0 {
+			return 0, fmt.Errorf("stream head for projector %q is negative: %d", p.name, head)
+		}
+
 		p.resolvedInitialCounter = uint64(head)
 		p.initialCounterResolved = true
 		return p.resolvedInitialCounter, nil
