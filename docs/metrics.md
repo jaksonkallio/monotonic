@@ -8,7 +8,7 @@ Projectors export Prometheus metrics. They are registered with `prometheus.Defau
 | `monotonic_projector_updates_total` | counter | `projector`, `status` | `Update` calls, split by `status="success"` or `status="error"`. |
 | `monotonic_projector_applied_events_total` | counter | `projector` | Events dispatched to handlers and committed. |
 
-Every series is labelled by projector name and bound when `NewProjector` is called, so all four series exist at zero from startup. That matters because a `rate()` over a series that does not exist yet is empty rather than zero, so an alert written against a projector that has never failed would otherwise be matching nothing at all.
+Every series is labelled by projector name and bound when `NewProjector` or `NewStreamProjector` is called, so all four series exist at zero from startup. That matters because a `rate()` over a series that does not exist yet is empty rather than zero, so an alert written against a projector that has never failed would otherwise be matching nothing at all.
 
 ## Freshness is the one to alert on
 
@@ -52,7 +52,7 @@ sum by (projector) (rate(monotonic_projector_applied_events_total[1m]))
 
 Read it as throughput, not as lag. Differencing it against the number of events written does not give you a backlog, for three separate reasons:
 
-- **Filtering.** A projector only ever sees the event types its handlers registered, via `Dispatch.EventFilters()`. A projector subscribed to two of your twenty event types is fully caught up while applying a small fraction of what was written, so the difference grows without bound and means nothing.
+- **Filtering.** A projector only ever sees the event types its handlers registered, via `Dispatch.EventFilters()` (or whatever its `EventLogReader` returns). A projector subscribed to two of your twenty event types is fully caught up while applying a small fraction of what was written, so the difference grows without bound and means nothing.
 - **Starting position.** A projector built with `WithInitialCounterForward()` skips everything written before its first update, and one built with `WithInitialCounterAt(n)` skips everything at or below `n`. Neither will ever account for that history.
 - **Truncation.** A rebuild replays events the projector has already applied once, and both passes add to the same cumulative counter. After a truncate the counter is ahead of the number of distinct events the projector has ever seen.
 

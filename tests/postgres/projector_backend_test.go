@@ -64,7 +64,7 @@ func readProjectorState(tb testing.TB, name string) monotonic.ProjectorStateSnap
 	if err != nil {
 		tb.Fatalf("read projector_state for %q: %v", name, err)
 	}
-	return monotonic.ProjectorStateSnapshot{GlobalCounter: uint64(counter), TruncateRequested: truncateRequested}
+	return monotonic.ProjectorStateSnapshot{GlobalCounter: counter, TruncateRequested: truncateRequested}
 }
 
 func appendTestEvent(tb testing.TB, store monotonic.Store, aggID string, counter int64, eventType string) {
@@ -186,7 +186,7 @@ func TestProjectorBackend_RollsBackOnHandlerError(t *testing.T) {
 	if got := projectedTotal(t, "proj_rb"); got != 0 {
 		t.Errorf("proj_rb total: want 0 (rolled back), got %d", got)
 	}
-	if got := readProjectorState(t, "rb").GlobalCounter; got != 0 {
+	if got := readProjectorState(t, "rb").GlobalCounter; got != monotonic.BeforeFirstCounter {
 		t.Errorf("projector_state must not advance on handler error, got %d", got)
 	}
 }
@@ -227,8 +227,8 @@ func TestProjectorBackend_BatchRollsBackEntirelyOnMidBatchError(t *testing.T) {
 	if got := projectedTotal(t, "proj_partial"); got != 0 {
 		t.Errorf("proj_partial total = %d after a failed batch, want 0; the first two events leaked", got)
 	}
-	if got := readProjectorState(t, "partial").GlobalCounter; got != 0 {
-		t.Errorf("projector_state = %d after a failed batch, want 0", got)
+	if got := readProjectorState(t, "partial").GlobalCounter; got != monotonic.BeforeFirstCounter {
+		t.Errorf("projector_state = %d after a failed batch, want BeforeFirstCounter", got)
 	}
 
 	// The batch is retried whole on the next Update.
@@ -396,8 +396,8 @@ func TestProjectorBackend_TruncateClearsProjectionAndCounterAtomically(t *testin
 	}
 
 	state := readProjectorState(t, "truncate")
-	if state.GlobalCounter != 0 {
-		t.Errorf("projector_state = %d after truncate, want 0", state.GlobalCounter)
+	if state.GlobalCounter != monotonic.BeforeFirstCounter {
+		t.Errorf("projector_state = %d after truncate, want BeforeFirstCounter", state.GlobalCounter)
 	}
 	if state.TruncateRequested {
 		t.Error("truncate_requested still set after the truncate was serviced")
@@ -766,7 +766,7 @@ func TestProjectorBackend_InitialCounterForwardSkipsHistory(t *testing.T) {
 	if got := projectedTotal(t, "proj_forward"); got != 0 {
 		t.Errorf("proj_forward total = %d, want 0; pre-existing history must be skipped", got)
 	}
-	if got := readProjectorState(t, "forward").GlobalCounter; got != uint64(head) {
+	if got := readProjectorState(t, "forward").GlobalCounter; got != head {
 		t.Errorf("projector_state = %d, want the stream head %d", got, head)
 	}
 

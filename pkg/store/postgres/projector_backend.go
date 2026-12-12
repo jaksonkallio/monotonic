@@ -43,7 +43,7 @@ func (b *ProjectorBackend) Migrate(ctx context.Context) error {
 
 // LockStateForModification opens a transaction, ensures a projector_state row exists for name, and locks it FOR UPDATE.
 // The caller owns the returned transaction and must end it.
-func (b *ProjectorBackend) LockStateForModification(ctx context.Context, name string, initialGlobalCounter uint64) (pgx.Tx, monotonic.ProjectorStateSnapshot, error) {
+func (b *ProjectorBackend) LockStateForModification(ctx context.Context, name string, initialGlobalCounter int64) (pgx.Tx, monotonic.ProjectorStateSnapshot, error) {
 	// Make sure there's a projector state row for this projector, inserting with initialGlobalCounter if missing.
 	if err := b.ensureState(ctx, name, initialGlobalCounter); err != nil {
 		return nil, monotonic.ProjectorStateSnapshot{}, err
@@ -65,12 +65,12 @@ func (b *ProjectorBackend) LockStateForModification(ctx context.Context, name st
 }
 
 // ensureState creates name's state row if it does not exist yet, which is the one moment initialGlobalCounter applies.
-func (b *ProjectorBackend) ensureState(ctx context.Context, name string, initialGlobalCounter uint64) error {
+func (b *ProjectorBackend) ensureState(ctx context.Context, name string, initialGlobalCounter int64) error {
 	if _, err := b.pool.Exec(ctx, `
 		INSERT INTO projector_state (projector_name, global_counter)
 		VALUES ($1, $2)
 		ON CONFLICT (projector_name) DO NOTHING
-	`, name, int64(initialGlobalCounter)); err != nil {
+	`, name, initialGlobalCounter); err != nil {
 		return fmt.Errorf("ensure projector_state row for %q: %w", name, err)
 	}
 	return nil
@@ -91,18 +91,18 @@ func lockExistingState(ctx context.Context, tx pgx.Tx, name string) (monotonic.P
 	}
 
 	return monotonic.ProjectorStateSnapshot{
-		GlobalCounter:     uint64(globalCounter),
+		GlobalCounter:     globalCounter,
 		TruncateRequested: truncateRequested,
 	}, nil
 }
 
 // CommitTruncatedStateFromModification rewinds name to resetToGlobalCounter, clears its truncate request, and commits the transaction along with the truncate handler's writes.
-func (b *ProjectorBackend) CommitTruncatedStateFromModification(ctx context.Context, tx pgx.Tx, name string, resetToGlobalCounter uint64) error {
+func (b *ProjectorBackend) CommitTruncatedStateFromModification(ctx context.Context, tx pgx.Tx, name string, resetToGlobalCounter int64) error {
 	if _, err := tx.Exec(ctx, `
 		UPDATE projector_state
 		SET global_counter = $2, truncate_requested = false, updated_at = now()
 		WHERE projector_name = $1
-	`, name, int64(resetToGlobalCounter)); err != nil {
+	`, name, resetToGlobalCounter); err != nil {
 		return fmt.Errorf("reset projector_state for %q: %w", name, err)
 	}
 
@@ -116,12 +116,12 @@ func (b *ProjectorBackend) CommitTruncatedStateFromModification(ctx context.Cont
 // CommitAdvancedStateFromModification advances name's resume counter and commits the transaction
 // along with the handlers' writes. truncate_requested is left alone so a request that arrived
 // mid-batch is still serviced by the next Update.
-func (b *ProjectorBackend) CommitAdvancedStateFromModification(ctx context.Context, tx pgx.Tx, name string, advancedToGlobalCounter uint64) error {
+func (b *ProjectorBackend) CommitAdvancedStateFromModification(ctx context.Context, tx pgx.Tx, name string, advancedToGlobalCounter int64) error {
 	if _, err := tx.Exec(ctx, `
 		UPDATE projector_state
 		SET global_counter = $2, updated_at = now()
 		WHERE projector_name = $1
-	`, name, int64(advancedToGlobalCounter)); err != nil {
+	`, name, advancedToGlobalCounter); err != nil {
 		return fmt.Errorf("advance projector_state for %q: %w", name, err)
 	}
 
@@ -139,9 +139,9 @@ func (b *ProjectorBackend) EnqueueTruncate(ctx context.Context, name string) err
 	// A projector that has never run has no row yet, and a bare UPDATE would silently do nothing.
 	if _, err := b.pool.Exec(ctx, `
 		INSERT INTO projector_state (projector_name, global_counter, truncate_requested)
-		VALUES ($1, 0, true)
+		VALUES ($1, $2, true)
 		ON CONFLICT (projector_name) DO UPDATE SET truncate_requested = true, updated_at = now()
-	`, name); err != nil {
+	`, name, monotonic.BeforeFirstCounter); err != nil {
 		return fmt.Errorf("enqueue truncate for %q: %w", name, err)
 	}
 	return nil

@@ -50,7 +50,7 @@ type fakeBackend struct {
 	// commitCalls counts Commit attempts, so a test can assert an idle Update writes nothing.
 	commitCalls int
 	// createdWith records the initial counter each state creation used, so a test can assert it is applied once and never again.
-	createdWith []uint64
+	createdWith []int64
 }
 
 func newFakeBackend() *fakeBackend {
@@ -66,7 +66,7 @@ func (b *fakeBackend) unlock(projectorName string) {
 	delete(b.locked, projectorName)
 }
 
-func (b *fakeBackend) LockStateForModification(_ context.Context, projectorName string, initialGlobalCounter uint64) (*testTx, monotonic.ProjectorStateSnapshot, error) {
+func (b *fakeBackend) LockStateForModification(_ context.Context, projectorName string, initialGlobalCounter int64) (*testTx, monotonic.ProjectorStateSnapshot, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -87,14 +87,14 @@ func (b *fakeBackend) LockStateForModification(_ context.Context, projectorName 
 	return &testTx{backend: b, name: projectorName}, b.state[projectorName], nil
 }
 
-func (b *fakeBackend) CommitAdvancedStateFromModification(_ context.Context, tx *testTx, projectorName string, advancedToGlobalCounter uint64) error {
+func (b *fakeBackend) CommitAdvancedStateFromModification(_ context.Context, tx *testTx, projectorName string, advancedToGlobalCounter int64) error {
 	return b.commit(tx, projectorName, func(state monotonic.ProjectorStateSnapshot) monotonic.ProjectorStateSnapshot {
 		state.GlobalCounter = advancedToGlobalCounter
 		return state
 	})
 }
 
-func (b *fakeBackend) CommitTruncatedStateFromModification(_ context.Context, tx *testTx, projectorName string, resetToGlobalCounter uint64) error {
+func (b *fakeBackend) CommitTruncatedStateFromModification(_ context.Context, tx *testTx, projectorName string, resetToGlobalCounter int64) error {
 	return b.commit(tx, projectorName, func(monotonic.ProjectorStateSnapshot) monotonic.ProjectorStateSnapshot {
 		return monotonic.ProjectorStateSnapshot{GlobalCounter: resetToGlobalCounter}
 	})
@@ -135,7 +135,7 @@ func (b *fakeBackend) stateOf(projectorName string) monotonic.ProjectorStateSnap
 	return b.state[projectorName]
 }
 
-func (b *fakeBackend) seed(projectorName string, counter uint64) {
+func (b *fakeBackend) seed(projectorName string, counter int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.state[projectorName] = monotonic.ProjectorStateSnapshot{GlobalCounter: counter}
@@ -459,8 +459,8 @@ func TestProjector_TruncateRunsHandlerAndRewindsState(t *testing.T) {
 	}
 
 	state := backend.stateOf("p1")
-	if state.GlobalCounter != 0 {
-		t.Errorf("counter = %d after truncate, want 0", state.GlobalCounter)
+	if state.GlobalCounter != monotonic.BeforeFirstCounter {
+		t.Errorf("counter = %d after truncate, want BeforeFirstCounter", state.GlobalCounter)
 	}
 	if state.TruncateRequested {
 		t.Error("TruncateRequested still set after the truncate was serviced")
@@ -536,8 +536,8 @@ func TestProjector_TruncateWithoutHandlerWedgesProjector(t *testing.T) {
 	if !result.Truncated {
 		t.Error("Truncated = false after the handler was registered, want true")
 	}
-	if got := backend.stateOf("p1").GlobalCounter; got != 0 {
-		t.Errorf("counter = %d after truncate, want 0", got)
+	if got := backend.stateOf("p1").GlobalCounter; got != monotonic.BeforeFirstCounter {
+		t.Errorf("counter = %d after truncate, want BeforeFirstCounter", got)
 	}
 }
 
@@ -687,8 +687,8 @@ func TestProjector_BatchIsAllOrNothingOnHandlerError(t *testing.T) {
 	if result.AppliedEvents != 0 {
 		t.Errorf("AppliedEvents = %d on a failed batch, want 0", result.AppliedEvents)
 	}
-	if got := backend.stateOf("p1").GlobalCounter; got != 0 {
-		t.Errorf("counter = %d after a failed batch, want 0 (nothing committed)", got)
+	if got := backend.stateOf("p1").GlobalCounter; got != monotonic.BeforeFirstCounter {
+		t.Errorf("counter = %d after a failed batch, want BeforeFirstCounter (nothing committed)", got)
 	}
 	if backend.commitCalls != 0 {
 		t.Errorf("commitCalls = %d on a failed batch, want 0", backend.commitCalls)
@@ -724,8 +724,8 @@ func TestProjector_UpdatePropagatesCommitError(t *testing.T) {
 	if _, err := p.Update(ctx); !errors.Is(err, backend.commitErr) {
 		t.Fatalf("Update err = %v, want %v", err, backend.commitErr)
 	}
-	if got := backend.stateOf("p1").GlobalCounter; got != 0 {
-		t.Errorf("counter = %d after a failed commit, want 0", got)
+	if got := backend.stateOf("p1").GlobalCounter; got != monotonic.BeforeFirstCounter {
+		t.Errorf("counter = %d after a failed commit, want BeforeFirstCounter", got)
 	}
 	// The failed commit left the transaction open; the projector's deferred Rollback must end it.
 	if backend.isLocked() {
@@ -773,7 +773,7 @@ func TestProjector_DrainAppliesEveryPendingEventAcrossBatches(t *testing.T) {
 	if err := p.Drain(ctx); err != nil {
 		t.Fatalf("Drain: %v", err)
 	}
-	if got := backend.stateOf("p1").GlobalCounter; got != uint64(numEvents) {
+	if got := backend.stateOf("p1").GlobalCounter; got != int64(numEvents) {
 		t.Errorf("counter = %d, want %d; Drain stopped before catching up", got, numEvents)
 	}
 	if cr.n != numEvents {
@@ -1164,7 +1164,7 @@ func TestDriveProjectors_AllStopOnContextCancellation(t *testing.T) {
 
 // --- initial counter tests ---
 
-func TestProjector_InitialCounterZeroReplaysEverything(t *testing.T) {
+func TestProjector_InitialCounterStartReplaysEverything(t *testing.T) {
 	ctx := context.Background()
 	store := monotonic.NewInMemoryStore()
 	for i := int64(1); i <= 5; i++ {
@@ -1407,20 +1407,22 @@ func TestProjector_InitialCounterForwardSurvivesLookupFailureUnderDrive(t *testi
 	}
 }
 
-func TestNewProjector_RejectsInitialCounterAboveMaxInt64(t *testing.T) {
+func TestNewProjector_RejectsInitialCounterBelowStart(t *testing.T) {
 	store := monotonic.NewInMemoryStore()
 	backend := newFakeBackend()
 
-	// Anything above MaxInt64 wraps negative on its way to a store that holds counters as int64.
-	for _, counter := range []uint64{math.MaxInt64 + 1, 1 << 63, math.MaxUint64} {
+	// No event log position lies below BeforeFirstCounter.
+	for _, counter := range []int64{monotonic.BeforeFirstCounter - 1, math.MinInt64} {
 		if _, err := monotonic.NewProjector("p1", store, noopDispatch(), backend, 0, monotonic.WithInitialCounterAt(counter)); err == nil {
 			t.Errorf("NewProjector with initial counter %d returned no error, want one", counter)
 		}
 	}
 
-	// The boundary itself is representable and must be accepted.
-	if _, err := monotonic.NewProjector("p1", store, noopDispatch(), backend, 0, monotonic.WithInitialCounterAt(math.MaxInt64)); err != nil {
-		t.Errorf("NewProjector with initial counter MaxInt64: %v", err)
+	// The boundaries themselves must be accepted.
+	for _, counter := range []int64{monotonic.BeforeFirstCounter, 0, math.MaxInt64} {
+		if _, err := monotonic.NewProjector("p1", store, noopDispatch(), backend, 0, monotonic.WithInitialCounterAt(counter)); err != nil {
+			t.Errorf("NewProjector with initial counter %d: %v", counter, err)
+		}
 	}
 }
 

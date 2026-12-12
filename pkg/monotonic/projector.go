@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
 	"sync"
 	"time"
 
@@ -15,9 +14,14 @@ import (
 // DefaultUpdateBatchSize is a sensible default maximum number of events loaded per Update call.
 const DefaultUpdateBatchSize = 100
 
+// BeforeFirstCounter is the resume counter of a projector that has applied nothing yet.
+// It sits below every valid event counter, so a projector starting here reads an event log from its very first event even when that event's counter is 0.
+const BeforeFirstCounter int64 = -1
+
 // ProjectorStateSnapshot is a projector's persisted state as of the moment its modification lock was taken.
 type ProjectorStateSnapshot struct {
-	GlobalCounter     uint64
+	// GlobalCounter is the counter of the last event applied, in the event log's own numbering, or BeforeFirstCounter if none has been.
+	GlobalCounter     int64
 	TruncateRequested bool
 }
 
@@ -28,9 +32,9 @@ type ModificationTx interface {
 
 // ProjectorBackend is the store-specific backend for handling projector state and projection modifications.
 type ProjectorBackend[Tx ModificationTx] interface {
-	LockStateForModification(ctx context.Context, projectorName string, initialGlobalCounter uint64) (Tx, ProjectorStateSnapshot, error)
-	CommitTruncatedStateFromModification(ctx context.Context, tx Tx, name string, resetToGlobalCounter uint64) error
-	CommitAdvancedStateFromModification(ctx context.Context, tx Tx, name string, advancedToGlobalCounter uint64) error
+	LockStateForModification(ctx context.Context, projectorName string, initialGlobalCounter int64) (Tx, ProjectorStateSnapshot, error)
+	CommitTruncatedStateFromModification(ctx context.Context, tx Tx, name string, resetToGlobalCounter int64) error
+	CommitAdvancedStateFromModification(ctx context.Context, tx Tx, name string, advancedToGlobalCounter int64) error
 	EnqueueTruncate(ctx context.Context, name string) error
 }
 
@@ -40,8 +44,8 @@ type ProjectorBackend[Tx ModificationTx] interface {
 type InitialCounterMode int
 
 const (
-	// InitialCounterZero starts at the beginning of the event stream, replaying everything. It is the default.
-	InitialCounterZero InitialCounterMode = iota
+	// InitialCounterStart starts at BeforeFirstCounter, the beginning of the event log, replaying everything. It is the default.
+	InitialCounterStart InitialCounterMode = iota
 	// InitialCounterForward starts at the stream head as of the projector's first Update, so everything already written is skipped.
 	// It suits a projector deployed into a system whose history it has no interest in rebuilding, and is the one mode that cannot be truncated.
 	InitialCounterForward
@@ -58,7 +62,7 @@ type ProjectorOption func(*projectorConfig)
 // projectorConfig collects option values; its zero value is the default configuration.
 type projectorConfig struct {
 	initialCounterMode  InitialCounterMode
-	initialCounterValue uint64
+	initialCounterValue int64
 }
 
 // WithInitialCounterForward makes a projector with no persisted state start at the head of the event stream rather than replaying it.
@@ -70,23 +74,29 @@ func WithInitialCounterForward() ProjectorOption {
 }
 
 // WithInitialCounterAt makes a projector with no persisted state start at counter, processing only events above it.
-// NewProjector rejects a counter above math.MaxInt64, which is the largest value a global counter can hold.
-// Truncation stays available and rewinds to counter rather than to zero, so a rebuild replays exactly the events the projector was configured to care about.
-func WithInitialCounterAt(counter uint64) ProjectorOption {
+// The constructor rejects a counter below BeforeFirstCounter, since no event log position lies before it.
+// Truncation stays available and rewinds to counter rather than to the start of the log, so a rebuild replays exactly the events the projector was configured to care about.
+func WithInitialCounterAt(counter int64) ProjectorOption {
 	return func(c *projectorConfig) {
 		c.initialCounterMode = InitialCounterExplicit
 		c.initialCounterValue = counter
 	}
 }
 
-// Projector reads events from a store and applies them to the projected state via dispatch.
-type Projector[Tx ModificationTx] struct {
+// Projector is a StreamProjector over a Monotonic aggregate Store, routing events with a Dispatch.
+type Projector[Tx ModificationTx] = StreamProjector[Tx, AggregateEvent]
+
+// StreamProjector reads events of type E from an EventLogReader and applies them to the projected state via a Router.
+// The stream need not be written by Monotonic; see EventLogReader for the ordering contract a reader must keep.
+type StreamProjector[Tx ModificationTx, E Counted] struct {
 	// name identifies this projector in the backend's state store.
 	name string
-	// store is the event source the projector reads from.
-	store Store
-	// dispatch routes events to handlers and supplies EventFilters.
-	dispatch *Dispatch[Tx]
+	// reader is the event stream the projector reads from.
+	reader EventLogReader[E]
+	// head reports the stream head for InitialCounterForward, nil when the reader cannot.
+	head HeadReader
+	// router applies each event to the projection.
+	router Router[Tx, E]
 	// backend runs each batch atomically with the counter advance.
 	backend ProjectorBackend[Tx]
 	// updateBatchSize caps the number of events loaded per Update call.
@@ -94,7 +104,7 @@ type Projector[Tx ModificationTx] struct {
 	// initialCounterMode decides the resume counter the backend creates this projector's state with.
 	initialCounterMode InitialCounterMode
 	// initialCounterValue is the starting counter when initialCounterMode is InitialCounterExplicit.
-	initialCounterValue uint64
+	initialCounterValue int64
 
 	// resolveInitialCounterMu guards the memoized InitialCounterForward lookup and is held across it, so concurrent Updates resolve the head once rather than racing to read it.
 	resolveInitialCounterMu sync.Mutex
@@ -103,12 +113,15 @@ type Projector[Tx ModificationTx] struct {
 	initialCounterResolved bool
 
 	// resolvedInitialCounter is the stream head as of the first successful lookup.
-	resolvedInitialCounter uint64
+	resolvedInitialCounter int64
 
 	// metrics are this projector's Prometheus series, bound to its name at construction.
 	metrics projectorMetrics
 }
 
+// NewProjector builds a projector over a Monotonic aggregate Store.
+// It reads only the events dispatch has handlers registered for.
+// Convenience wrapper around the more general `NewStreamProjector` function for Monotonic aggregate Stores.
 func NewProjector[Tx ModificationTx](
 	name string,
 	store Store,
@@ -117,8 +130,44 @@ func NewProjector[Tx ModificationTx](
 	updateBatchSize int,
 	opts ...ProjectorOption,
 ) (*Projector[Tx], error) {
+	if store == nil {
+		return nil, fmt.Errorf("NewProjector: store must be non-nil")
+	}
+	if dispatch == nil {
+		return nil, fmt.Errorf("NewProjector: dispatch must be non-nil")
+	}
+
+	return NewStreamProjector(
+		name,
+		EventLogReader[AggregateEvent](storeLogReader[Tx]{
+			store:    store,
+			dispatch: dispatch,
+		}),
+		Router[Tx, AggregateEvent](dispatch),
+		backend,
+		updateBatchSize,
+		opts...,
+	)
+}
+
+// NewStreamProjector builds a projector over any EventLogReader, including streams not written by Monotonic.
+// WithInitialCounterForward requires the reader to also implement HeadReader, and is rejected here otherwise.
+func NewStreamProjector[Tx ModificationTx, E Counted](
+	name string,
+	reader EventLogReader[E],
+	router Router[Tx, E],
+	backend ProjectorBackend[Tx],
+	updateBatchSize int,
+	opts ...ProjectorOption,
+) (*StreamProjector[Tx, E], error) {
 	if name == "" {
-		return nil, fmt.Errorf("NewProjector: name must be non-empty")
+		return nil, fmt.Errorf("name must be non-empty")
+	}
+	if reader == nil {
+		return nil, fmt.Errorf("reader must be non-nil")
+	}
+	if router == nil {
+		return nil, fmt.Errorf("router must be non-nil")
 	}
 	if updateBatchSize <= 0 {
 		updateBatchSize = DefaultUpdateBatchSize
@@ -128,15 +177,20 @@ func NewProjector[Tx ModificationTx](
 		opt(&config)
 	}
 
-	// Global counters are int64 everywhere they are stored and queried, so anything above MaxInt64 wraps negative on its way to the store.
-	if config.initialCounterMode == InitialCounterExplicit && config.initialCounterValue > math.MaxInt64 {
-		return nil, fmt.Errorf("NewProjector: initial counter %d exceeds the largest representable global counter %d", config.initialCounterValue, int64(math.MaxInt64))
+	if config.initialCounterMode == InitialCounterExplicit && config.initialCounterValue < BeforeFirstCounter {
+		return nil, fmt.Errorf("initial counter %d is below BeforeFirstCounter (%d)", config.initialCounterValue, BeforeFirstCounter)
 	}
 
-	return &Projector[Tx]{
+	head, _ := reader.(HeadReader)
+	if config.initialCounterMode == InitialCounterForward && head == nil {
+		return nil, ErrHeadReaderRequired
+	}
+
+	return &StreamProjector[Tx, E]{
 		name:                name,
-		store:               store,
-		dispatch:            dispatch,
+		reader:              reader,
+		head:                head,
+		router:              router,
 		backend:             backend,
 		updateBatchSize:     updateBatchSize,
 		initialCounterMode:  config.initialCounterMode,
@@ -145,8 +199,11 @@ func NewProjector[Tx ModificationTx](
 	}, nil
 }
 
+// ErrHeadReaderRequired reports that WithInitialCounterForward was used with an EventLogReader that does not implement HeadReader, so there is no way to find the stream head to start from.
+var ErrHeadReaderRequired = errors.New("WithInitialCounterForward requires an EventLogReader that implements HeadReader")
+
 // initialGlobalCounter resolves the counter the backend should create this projector's state with.
-func (p *Projector[Tx]) initialGlobalCounter(ctx context.Context) (uint64, error) {
+func (p *StreamProjector[Tx, E]) initialGlobalCounter(ctx context.Context) (int64, error) {
 	switch p.initialCounterMode {
 	case InitialCounterExplicit:
 		return p.initialCounterValue, nil
@@ -158,16 +215,20 @@ func (p *Projector[Tx]) initialGlobalCounter(ctx context.Context) (uint64, error
 			return p.resolvedInitialCounter, nil
 		}
 
-		head, err := p.store.MaxGlobalCounter(ctx)
+		head, err := p.head.MaxCounter(ctx)
 		if err != nil {
 			return 0, fmt.Errorf("read stream head for projector %q: %w", p.name, err)
 		}
 
-		p.resolvedInitialCounter = uint64(head)
+		if head < BeforeFirstCounter {
+			return 0, fmt.Errorf("stream head for projector %q is %d, below BeforeFirstCounter (%d)", p.name, head, BeforeFirstCounter)
+		}
+
+		p.resolvedInitialCounter = head
 		p.initialCounterResolved = true
 		return p.resolvedInitialCounter, nil
 	default:
-		return 0, nil
+		return BeforeFirstCounter, nil
 	}
 }
 
@@ -179,8 +240,8 @@ type ProjectorUpdateResult struct {
 	// Truncated reports whether this call serviced a truncate request instead of applying events.
 	Truncated bool
 
-	// AdvancedToGlobalCounter is the resume position after this call, 0 after a truncate.
-	AdvancedToGlobalCounter uint64
+	// AdvancedToGlobalCounter is the resume position after this call: the counter of the last event applied, or the projector's starting counter after a truncate.
+	AdvancedToGlobalCounter int64
 }
 
 // Updated reports whether this call did any meaningful work.
@@ -189,14 +250,14 @@ func (p ProjectorUpdateResult) Updated() bool {
 }
 
 // Update runs one unit of projector work under a single modification transaction.
-func (p *Projector[Tx]) Update(ctx context.Context) (ProjectorUpdateResult, error) {
+func (p *StreamProjector[Tx, E]) Update(ctx context.Context) (ProjectorUpdateResult, error) {
 	result, err := p.update(ctx)
 	p.metrics.observeUpdate(result, err)
 	return result, err
 }
 
 // update is Update without the metrics bookkeeping.
-func (p *Projector[Tx]) update(ctx context.Context) (ProjectorUpdateResult, error) {
+func (p *StreamProjector[Tx, E]) update(ctx context.Context) (ProjectorUpdateResult, error) {
 	initialGlobalCounter, err := p.initialGlobalCounter(ctx)
 	if err != nil {
 		return ProjectorUpdateResult{}, err
@@ -214,14 +275,9 @@ func (p *Projector[Tx]) update(ctx context.Context) (ProjectorUpdateResult, erro
 	return p.advance(ctx, tx, snapshot)
 }
 
-func (p *Projector[Tx]) advance(ctx context.Context, tx Tx, snapshot ProjectorStateSnapshot) (ProjectorUpdateResult, error) {
+func (p *StreamProjector[Tx, E]) advance(ctx context.Context, tx Tx, snapshot ProjectorStateSnapshot) (ProjectorUpdateResult, error) {
 	// Get all events since lock snapshot global counter.
-	events, err := p.store.LoadGlobalEvents(
-		ctx,
-		p.dispatch.EventFilters(),
-		int64(snapshot.GlobalCounter),
-		p.updateBatchSize,
-	)
+	events, err := p.reader.LoadEvents(ctx, snapshot.GlobalCounter, p.updateBatchSize)
 	if err != nil {
 		return ProjectorUpdateResult{}, fmt.Errorf("load events: %w", err)
 	}
@@ -229,20 +285,21 @@ func (p *Projector[Tx]) advance(ctx context.Context, tx Tx, snapshot ProjectorSt
 	advancedToGlobalCounter := snapshot.GlobalCounter
 	appliedEvents := 0
 	for _, event := range events {
-		if uint64(event.Event.GlobalCounter) <= advancedToGlobalCounter {
-			// This should never happen if the store is implemented correctly.
-			return ProjectorUpdateResult{}, fmt.Errorf("event global counter %d out of order, below advancement to global counter %d", event.Event.GlobalCounter, advancedToGlobalCounter)
+		counter := event.ProjectorCounter()
+		if counter < 0 || counter <= advancedToGlobalCounter {
+			// This should never happen if the reader keeps the Counted and EventLogReader contracts.
+			return ProjectorUpdateResult{}, fmt.Errorf("event counter %d out of order, at or below advancement to counter %d", counter, advancedToGlobalCounter)
 		}
 
-		// Apply this one event via dispatch.
-		err := p.dispatch.Apply(ctx, tx, event)
+		// Apply this one event via the router.
+		err := p.router.Apply(ctx, tx, event)
 		if err != nil {
-			return ProjectorUpdateResult{}, fmt.Errorf("apply event %d: %w", event.Event.GlobalCounter, err)
+			return ProjectorUpdateResult{}, fmt.Errorf("apply event %d: %w", counter, err)
 		}
 
 		// Bump counters.
 		appliedEvents++
-		advancedToGlobalCounter = uint64(event.Event.GlobalCounter)
+		advancedToGlobalCounter = counter
 	}
 
 	if appliedEvents == 0 {
@@ -265,23 +322,23 @@ func (p *Projector[Tx]) advance(ctx context.Context, tx Tx, snapshot ProjectorSt
 // A projector with no truncate handler wedges here rather than rewinding, and that is deliberate.
 // Rewinding without clearing would replay the whole stream over the existing projection, which is silent corruption for any handler that accumulates.
 // The request is left set so the wedge survives a restart: the only ways out are to register a handler or to clear the flag by hand, both of which are deliberate acts.
-func (p *Projector[Tx]) truncate(ctx context.Context, tx Tx, resetToGlobalCounter uint64) (ProjectorUpdateResult, error) {
+func (p *StreamProjector[Tx, E]) truncate(ctx context.Context, tx Tx, resetToGlobalCounter int64) (ProjectorUpdateResult, error) {
 	// Checked here as well as in RequestTruncate because the flag can also be set straight on the backend or by hand in the store.
 	if p.initialCounterMode == InitialCounterForward {
 		return ProjectorUpdateResult{}, fmt.Errorf("truncate requested but %w", ErrInitialCounterNotReproducible)
 	}
 
-	// Checked before dispatching so the error can name the condition; Dispatch.Truncate reports the same sentinel for anyone calling it directly.
-	if !p.dispatch.HasTruncateHandler() {
+	// Checked before dispatching so the error can name the condition; Router.Truncate reports the same sentinel for anyone calling it directly.
+	if !p.router.HasTruncateHandler() {
 		return ProjectorUpdateResult{}, fmt.Errorf("truncate requested but %w", ErrNoTruncateHandler)
 	}
 
-	// Call dispatch handler for executing the actual projection truncation.
-	if err := p.dispatch.Truncate(ctx, tx); err != nil {
+	// Call the router's truncate handler for executing the actual projection truncation.
+	if err := p.router.Truncate(ctx, tx); err != nil {
 		return ProjectorUpdateResult{}, fmt.Errorf("truncate: %w", err)
 	}
 
-	// Rewound to where this projector starts rather than to zero, so an InitialCounterExplicit projector replays exactly the events it was configured to care about.
+	// Rewound to where this projector starts rather than always to BeforeFirstCounter, so an InitialCounterExplicit projector replays exactly the events it was configured to care about.
 	if err := p.backend.CommitTruncatedStateFromModification(ctx, tx, p.name, resetToGlobalCounter); err != nil {
 		return ProjectorUpdateResult{}, fmt.Errorf("commit truncated state: %w", err)
 	}
@@ -295,7 +352,7 @@ func (p *Projector[Tx]) truncate(ctx context.Context, tx Tx, resetToGlobalCounte
 // Drain calls Update until the projector is caught up, then returns nil.
 // It never sleeps and never waits for new events, so it terminates: it is for tests, backfills, CLI tools, and priming a read model before serving traffic.
 // Use Drive for a long-running process that should keep polling.
-func (p *Projector[Tx]) Drain(ctx context.Context) error {
+func (p *StreamProjector[Tx, E]) Drain(ctx context.Context) error {
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -325,7 +382,7 @@ func DefaultDriveErrorBackoff() *Retry {
 // Pass nil for DefaultDriveErrorBackoff.
 // Waiting goes through Retry.WaitForNextAttemptIndefinitely, so the backoff's MaxAttempts bounds how far the wait grows rather than how many attempts are allowed; see Retry.PlateauedBackoff.
 // A BackoffFn returning zero means retry immediately, matching the BackoffFn contract, so pairing one with Drive gives a busy loop on a persistent error.
-func (p *Projector[Tx]) Drive(ctx context.Context, pollInterval time.Duration, errorBackoff *Retry) error {
+func (p *StreamProjector[Tx, E]) Drive(ctx context.Context, pollInterval time.Duration, errorBackoff *Retry) error {
 	if errorBackoff == nil || errorBackoff.Backoff == nil {
 		errorBackoff = DefaultDriveErrorBackoff()
 	}
@@ -377,13 +434,13 @@ func (p *Projector[Tx]) Drive(ctx context.Context, pollInterval time.Duration, e
 }
 
 // RequestTruncate asks this projector to clear its projection and rebuild from the start of the event stream on its next Update.
-func (p *Projector[Tx]) RequestTruncate(ctx context.Context) error {
+func (p *StreamProjector[Tx, E]) RequestTruncate(ctx context.Context) error {
 	if p.initialCounterMode == InitialCounterForward {
 		return fmt.Errorf("cannot request truncate because %w; reconfigure it with a fixed starting counter to make truncation available", ErrInitialCounterNotReproducible)
 	}
 
-	if !p.dispatch.HasTruncateHandler() {
-		return fmt.Errorf("cannot request truncate because %w; register one with Dispatch.OnTruncate", ErrNoTruncateHandler)
+	if !p.router.HasTruncateHandler() {
+		return fmt.Errorf("cannot request truncate because %w; register one with OnTruncate", ErrNoTruncateHandler)
 	}
 
 	if err := p.backend.EnqueueTruncate(ctx, p.name); err != nil {
@@ -394,12 +451,12 @@ func (p *Projector[Tx]) RequestTruncate(ctx context.Context) error {
 }
 
 // Name returns the projector name used in the backend's state store.
-func (p *Projector[Tx]) Name() string {
+func (p *StreamProjector[Tx, E]) Name() string {
 	return p.name
 }
 
 // ProjectorDrainer is implemented by any projector that can be caught up by DrainProjectors.
-// *Projector[Tx] satisfies this interface for any Tx, so DrainProjectors can catch up projectors with different transaction types together.
+// *StreamProjector[Tx, E] satisfies this interface for any Tx and E, so DrainProjectors can catch up projectors with different transaction and event types together.
 type ProjectorDrainer interface {
 	Drain(ctx context.Context) error
 }
