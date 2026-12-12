@@ -5,7 +5,8 @@ import (
 )
 
 // Counted is what a projector needs to know about an event.
-// The counter is the projector's resume cursor, so it must be unique within the stream and strictly increasing in the order LoadEvents returns events.
+// The counter is the projector's resume cursor, so it must be non-negative, unique within the stream, and strictly increasing in the order LoadEvents returns events.
+// Counters may start at 0 or 1; a new projector starts at BeforeFirstCounter, below both.
 type Counted interface {
 	ProjectorCounter() int64
 }
@@ -14,6 +15,7 @@ type Counted interface {
 // The stream does not have to be written by Monotonic: anything that can hand back events in counter order works, such as a plain table with an increasing integer column.
 type EventLogReader[E Counted] interface {
 	// LoadEvents returns events with counter > afterCounter in ascending counter order.
+	// afterCounter is BeforeFirstCounter (-1) for a projector that has applied nothing yet, so the query must not assume it is non-negative.
 	// Event order must match visibility order: if an event becomes visible after a subsequent event was already read, the newly visible event is permanently missed.
 	// Limit caps the number of returned events; 0 means no limit.
 	LoadEvents(ctx context.Context, afterCounter int64, limit int) ([]E, error)
@@ -22,7 +24,8 @@ type EventLogReader[E Counted] interface {
 // HeadReader is optionally implemented by an EventLogReader that can report the counter of its newest event.
 // It is needed only by projectors configured with WithInitialCounterForward; NewStreamProjector rejects that option for a reader that does not implement it.
 type HeadReader interface {
-	// MaxCounter returns the counter of the newest event in the stream, or 0 if the stream is empty.
+	// MaxCounter returns the counter of the newest event in the stream.
+	// For an empty stream it returns BeforeFirstCounter, or any value below the stream's first counter: a log whose counters start at 1 may return 0, but a zero-based log must return BeforeFirstCounter, or its first event would be skipped.
 	MaxCounter(ctx context.Context) (int64, error)
 }
 
@@ -90,7 +93,7 @@ func (s storeLogReader[Tx]) LoadEvents(ctx context.Context, afterCounter int64, 
 	return s.store.LoadGlobalEvents(ctx, s.dispatch.EventFilters(), afterCounter, limit)
 }
 
-// MaxCounter reports the store's newest global counter.
+// MaxCounter reports the store's newest global counter, or 0 when it is empty, which is below the store's first global counter of 1.
 func (s storeLogReader[Tx]) MaxCounter(ctx context.Context) (int64, error) {
 	return s.store.MaxGlobalCounter(ctx)
 }

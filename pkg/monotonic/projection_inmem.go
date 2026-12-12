@@ -116,7 +116,7 @@ func (tx *InMemoryProjectionTx[T]) Rollback(context.Context) error {
 // LockStateForModification takes the projection's modification lock and returns a transaction
 // buffering a clone of the committed rows, along with projectorName's state as of that moment.
 // The lock is held until the returned transaction commits or rolls back.
-func (p *InMemoryProjection[T]) LockStateForModification(_ context.Context, projectorName string, initialGlobalCounter uint64) (*InMemoryProjectionTx[T], ProjectorStateSnapshot, error) {
+func (p *InMemoryProjection[T]) LockStateForModification(_ context.Context, projectorName string, initialGlobalCounter int64) (*InMemoryProjectionTx[T], ProjectorStateSnapshot, error) {
 	p.txMu.Lock()
 
 	p.mu.Lock()
@@ -134,7 +134,7 @@ func (p *InMemoryProjection[T]) LockStateForModification(_ context.Context, proj
 
 // CommitAdvancedStateFromModification commits the buffered rows and advances projectorName's
 // resume counter, then releases the modification lock.
-func (p *InMemoryProjection[T]) CommitAdvancedStateFromModification(_ context.Context, tx *InMemoryProjectionTx[T], projectorName string, advancedToGlobalCounter uint64) error {
+func (p *InMemoryProjection[T]) CommitAdvancedStateFromModification(_ context.Context, tx *InMemoryProjectionTx[T], projectorName string, advancedToGlobalCounter int64) error {
 	// TruncateRequested is deliberately carried through rather than cleared: a request that
 	// arrived while this batch was applying must still be serviced by the next Update.
 	return p.commit(tx, projectorName, func(state ProjectorStateSnapshot) ProjectorStateSnapshot {
@@ -145,7 +145,7 @@ func (p *InMemoryProjection[T]) CommitAdvancedStateFromModification(_ context.Co
 
 // CommitTruncatedStateFromModification commits the truncated rows, rewinds projectorName to the
 // start of the stream and clears its truncate request, then releases the modification lock.
-func (p *InMemoryProjection[T]) CommitTruncatedStateFromModification(_ context.Context, tx *InMemoryProjectionTx[T], projectorName string, resetToGlobalCounter uint64) error {
+func (p *InMemoryProjection[T]) CommitTruncatedStateFromModification(_ context.Context, tx *InMemoryProjectionTx[T], projectorName string, resetToGlobalCounter int64) error {
 	return p.commit(tx, projectorName, func(ProjectorStateSnapshot) ProjectorStateSnapshot {
 		return ProjectorStateSnapshot{GlobalCounter: resetToGlobalCounter}
 	})
@@ -179,17 +179,24 @@ func (p *InMemoryProjection[T]) EnqueueTruncate(_ context.Context, projectorName
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	state := p.state[projectorName]
+	state, ok := p.state[projectorName]
+	if !ok {
+		// A projector that has never run has applied nothing.
+		state.GlobalCounter = BeforeFirstCounter
+	}
 	state.TruncateRequested = true
 	p.state[projectorName] = state
 	return nil
 }
 
-// State returns projectorName's committed state, or the zero snapshot if it has never run.
+// State returns projectorName's committed state, or a snapshot at BeforeFirstCounter if it has never run.
 func (p *InMemoryProjection[T]) State(projectorName string) ProjectorStateSnapshot {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	return p.state[projectorName]
+	if state, ok := p.state[projectorName]; ok {
+		return state
+	}
+	return ProjectorStateSnapshot{GlobalCounter: BeforeFirstCounter}
 }
 
 // Get returns the committed row for key and whether it exists.

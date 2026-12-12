@@ -56,7 +56,8 @@ func (s headSliceLogReader) MaxCounter(context.Context) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.events) == 0 {
-		return 0, nil
+		// Below any counter, including a first counter of 0.
+		return monotonic.BeforeFirstCounter, nil
 	}
 	return s.events[len(s.events)-1].OccurredAtMillis, nil
 }
@@ -193,8 +194,8 @@ func TestStreamProjector_RejectsOutOfOrderReader(t *testing.T) {
 	if _, ok := projection.Get("ana"); ok {
 		t.Errorf("projection has a row after a rolled-back batch")
 	}
-	if got := projection.State("game-scores").GlobalCounter; got != 0 {
-		t.Errorf("resume counter = %d, want 0", got)
+	if got := projection.State("game-scores").GlobalCounter; got != monotonic.BeforeFirstCounter {
+		t.Errorf("resume counter = %d, want BeforeFirstCounter", got)
 	}
 }
 
@@ -205,6 +206,87 @@ func TestStreamProjector_RejectsNilReaderAndRouter(t *testing.T) {
 	}
 	if _, err := monotonic.NewStreamProjector[scoreTx, gameEvent]("p", &sliceLogReader{}, nil, projection, 0); err == nil {
 		t.Error("nil router: want error")
+	}
+}
+
+// TestStreamProjector_ZeroBasedLog covers a log whose first counter is 0, like a Kafka partition offset.
+// The cursor must start below 0 so that first event is read, and must then hold the log's own offsets with no translation.
+func TestStreamProjector_ZeroBasedLog(t *testing.T) {
+	ctx := context.Background()
+	reader := &sliceLogReader{}
+	reader.add(
+		gameEvent{OccurredAtMillis: 0, Player: "ana", Kind: "scored", Points: 3},
+		gameEvent{OccurredAtMillis: 1, Player: "ana", Kind: "scored", Points: 4},
+		gameEvent{OccurredAtMillis: 2, Player: "ben", Kind: "scored", Points: 5},
+	)
+	projection := monotonic.NewInMemoryProjection[int]()
+	projector, err := monotonic.NewStreamProjector("game-scores", reader, scoreRouter(), projection, 0)
+	if err != nil {
+		t.Fatalf("NewStreamProjector: %v", err)
+	}
+
+	if got := projection.State("game-scores").GlobalCounter; got != monotonic.BeforeFirstCounter {
+		t.Errorf("resume counter before any update = %d, want BeforeFirstCounter", got)
+	}
+	if err := projector.Drain(ctx); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	assertScore(t, projection, "ana", 7)
+	assertScore(t, projection, "ben", 5)
+	if got := projection.State("game-scores").GlobalCounter; got != 2 {
+		t.Errorf("resume counter = %d, want 2, the last offset in the log's own numbering", got)
+	}
+
+	// A rebuild rewinds below 0 again, so offset 0 is replayed rather than skipped.
+	if err := projector.RequestTruncate(ctx); err != nil {
+		t.Fatalf("RequestTruncate: %v", err)
+	}
+	if err := projector.Drain(ctx); err != nil {
+		t.Fatalf("Drain after truncate: %v", err)
+	}
+	assertScore(t, projection, "ana", 7)
+}
+
+// TestStreamProjector_ForwardOnEmptyZeroBasedLog covers a head lookup on an empty zero-based log.
+// The head must come back below 0, because reporting 0 would make the projector skip the first event when it arrives.
+func TestStreamProjector_ForwardOnEmptyZeroBasedLog(t *testing.T) {
+	ctx := context.Background()
+	inner := &sliceLogReader{}
+	projection := monotonic.NewInMemoryProjection[int]()
+	projector, err := monotonic.NewStreamProjector("game-scores", headSliceLogReader{inner}, scoreRouter(), projection, 0,
+		monotonic.WithInitialCounterForward(),
+	)
+	if err != nil {
+		t.Fatalf("NewStreamProjector: %v", err)
+	}
+	if err := projector.Drain(ctx); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+
+	inner.add(gameEvent{OccurredAtMillis: 0, Player: "ana", Kind: "scored", Points: 1})
+	if err := projector.Drain(ctx); err != nil {
+		t.Fatalf("Drain after first event: %v", err)
+	}
+	assertScore(t, projection, "ana", 1)
+}
+
+// headLogReader reports a fixed head, to exercise the projector's validation of it.
+type headLogReader struct {
+	*sliceLogReader
+	head int64
+}
+
+func (r headLogReader) MaxCounter(context.Context) (int64, error) { return r.head, nil }
+
+func TestStreamProjector_RejectsHeadBelowStart(t *testing.T) {
+	projector, err := monotonic.NewStreamProjector("game-scores", headLogReader{&sliceLogReader{}, monotonic.BeforeFirstCounter - 1}, scoreRouter(), monotonic.NewInMemoryProjection[int](), 0,
+		monotonic.WithInitialCounterForward(),
+	)
+	if err != nil {
+		t.Fatalf("NewStreamProjector: %v", err)
+	}
+	if _, err := projector.Update(context.Background()); err == nil {
+		t.Error("Update with a head below BeforeFirstCounter returned no error, want one")
 	}
 }
 

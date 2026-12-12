@@ -287,7 +287,7 @@ Without this, the failure case example would be:
 The projector doesn't need a Monotonic `Store`. `NewStreamProjector` takes any `EventLogReader[E]`, so you can use Monotonic only for its projector capability. Useful for projecting over an arbitrary event log, such as a Postgres table.
 
 ```go
-// Your own event type. The only requirement is a cursor: unique, and increasing in the order events are returned.
+// Your own event type. The only requirement is a cursor: non-negative, unique, and increasing in the order events are returned.
 type GameEvent struct {
 	OccurredAtMillis int64
 	Player           string
@@ -314,6 +314,8 @@ projector, err := m.NewStreamProjector("player-scores", GameEventLogReader{pool}
 ```
 
 Everything else works the same way: `Drain`, `Drive`, `RequestTruncate` to rebuild, and Prometheus metrics. A reader over a foreign log must keep the same visibility rule as a Monotonic store (see above): once an event with counter `N` can be read, no event with a lower counter may appear later. If an event with a lower counter did appear later, it would be permanently skipped by the projector unless it is truncated and replayed from scratch.
+
+Counters can start at 0 or 1, so a zero-based log like a Kafka partition needs no translation. A new projector starts at `BeforeFirstCounter` (-1), and its stored counter is always the last counter it applied, in the log's own numbering. If the reader implements `HeadReader` for `WithInitialCounterForward`, an empty zero-based log must report `BeforeFirstCounter` as its head rather than 0, or the first event will be skipped.
 
 ## Benchmarks
 

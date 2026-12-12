@@ -104,7 +104,7 @@ func runTx(
 }
 
 // advance commits a transaction as an event batch would.
-func advance(proj *monotonic.InMemoryProjection[summaryRow], projectorName string, counter uint64) func(context.Context, *monotonic.InMemoryProjectionTx[summaryRow]) error {
+func advance(proj *monotonic.InMemoryProjection[summaryRow], projectorName string, counter int64) func(context.Context, *monotonic.InMemoryProjectionTx[summaryRow]) error {
 	return func(ctx context.Context, tx *monotonic.InMemoryProjectionTx[summaryRow]) error {
 		return proj.CommitAdvancedStateFromModification(ctx, tx, projectorName, counter)
 	}
@@ -242,8 +242,8 @@ func TestInMemoryProjection_TruncateClearsRowsAndCounter(t *testing.T) {
 	if got := len(proj.All()); got != 0 {
 		t.Errorf("All() len = %d, want 0 after truncate", got)
 	}
-	if state := proj.State("balances"); state.GlobalCounter != 0 || state.TruncateRequested {
-		t.Errorf("state = %+v after truncate, want zero", state)
+	if state := proj.State("balances"); state.GlobalCounter != monotonic.BeforeFirstCounter || state.TruncateRequested {
+		t.Errorf("state = %+v after truncate, want BeforeFirstCounter and no pending request", state)
 	}
 
 	// The rewound projector rebuilds from the start of the stream.
