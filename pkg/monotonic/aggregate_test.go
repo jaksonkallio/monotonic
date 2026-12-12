@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 )
 
 const (
@@ -494,7 +495,8 @@ func TestConcurrentAppends_HighContentionRetries(t *testing.T) {
 	const numGoroutines = 100
 	const eventsPerGoroutine = 5
 
-	results := make(chan bool, numGoroutines)
+	// Each goroutine reports how many of its events were appended, since one that runs out of retries partway has still committed the events before that point.
+	appended := make(chan int, numGoroutines)
 
 	// All goroutines compete for the same aggregate
 	for i := 0; i < numGoroutines; i++ {
@@ -503,38 +505,40 @@ func TestConcurrentAppends_HighContentionRetries(t *testing.T) {
 			// More retries for high contention scenario
 			retry := NewRetry(20, ExponentialBackoff(0))
 
-			success := true
+			n := 0
 			for j := 0; j < eventsPerGoroutine; j++ {
 				err := c.AcceptThenApplyRetryable(ctx, *retry,
 					NewEvent(eventIncremented, incrementedPayload{Amount: 1}))
 				if err != nil {
-					success = false
 					break
 				}
+				n++
 			}
-			results <- success
+			appended <- n
 		}(i)
 	}
 
 	// Collect results
-	successCount := 0
+	totalAppended := 0
+	completeCount := 0
 	for i := 0; i < numGoroutines; i++ {
-		if <-results {
-			successCount++
+		n := <-appended
+		totalAppended += n
+		if n == eventsPerGoroutine {
+			completeCount++
 		}
 	}
 
-	// With sufficient retries, all should eventually succeed
-	if successCount != numGoroutines {
-		t.Logf("warning: only %d/%d goroutines succeeded under high contention",
-			successCount, numGoroutines)
+	// Zero backoff makes it possible for an unlucky goroutine to lose every attempt, so a shortfall is reported rather than failed.
+	if completeCount != numGoroutines {
+		t.Logf("warning: only %d/%d goroutines appended all their events under high contention",
+			completeCount, numGoroutines)
 	}
 
-	// Verify final state matches successful writes
+	// Every reported append must be in the store, and nothing else: no lost or duplicated writes.
 	finalCounter, _ := loadCounter(ctx, store, "high-contention")
-	expectedValue := successCount * eventsPerGoroutine
-	if finalCounter.Value != expectedValue {
-		t.Errorf("expected final value %d, got %d", expectedValue, finalCounter.Value)
+	if finalCounter.Value != totalAppended {
+		t.Errorf("expected final value %d, got %d", totalAppended, finalCounter.Value)
 	}
 }
 
@@ -596,7 +600,8 @@ func TestConcurrentBatchAppends(t *testing.T) {
 	for i := 0; i < numGoroutines; i++ {
 		go func(id int) {
 			c, _ := loadCounter(ctx, store, "batch-concurrent")
-			retry := NewRetry(15, ExponentialBackoff(0))
+			// Jittered backoff spreads the retries out; with zero backoff, an unlucky goroutine can lose every one of its attempts in a row.
+			retry := NewRetry(15, WithJitter(ExponentialBackoff(time.Microsecond)))
 
 			// Create a batch of events
 			events := make([]Event, batchSize)
