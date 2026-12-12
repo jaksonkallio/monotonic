@@ -282,9 +282,9 @@ Without this, the failure case example would be:
 6. Tx A commits
 7. Event log readers permanently skipped event with global counter 100, never having been read.
 
-## Projecting Streams Monotonic Didn't Write
+## Projecting Event Logs Monotonic Didn't Write
 
-The projector doesn't need a Monotonic `Store`. `NewStreamProjector` takes any `EventLogReader[E]`, so you can use Monotonic only for its projectors over an event log some other system writes, such as a plain Postgres table of in-game events.
+The projector doesn't need a Monotonic `Store`. `NewStreamProjector` takes any `EventLogReader[E]`, so you can use Monotonic only for its projector capability. Useful for projecting over an arbitrary event log, such as a Postgres table.
 
 ```go
 // Your own event type. The only requirement is a cursor: unique, and increasing in the order events are returned.
@@ -301,6 +301,7 @@ func (s GameEventLogReader) LoadEvents(ctx context.Context, afterCounter int64, 
 	// SELECT ... FROM game_events WHERE occurred_at_ms > $1 ORDER BY occurred_at_ms LIMIT $2
 }
 
+// Router is what "handles" log events into projection changes.
 router := m.NewFuncRouter(func(ctx context.Context, tx pgx.Tx, e GameEvent) error {
 	_, err := tx.Exec(ctx, `INSERT INTO scores ... ON CONFLICT ... DO UPDATE ...`, e.Player, e.Points)
 	return err
@@ -312,9 +313,7 @@ router := m.NewFuncRouter(func(ctx context.Context, tx pgx.Tx, e GameEvent) erro
 projector, err := m.NewStreamProjector("player-scores", GameEventLogReader{pool}, router, pgstore.NewProjectorBackend(pool), 0)
 ```
 
-Everything else works the same way: `Drain`, `Drive`, `RequestTruncate` to rebuild, and the metrics. `WithInitialCounterForward` also needs the reader to implement `HeadReader` (`MaxCounter`), and `NewStreamProjector` returns `ErrHeadReaderRequired` if it doesn't. `NewProjector` is this same projector, with the aggregate `Store` adapted as the reader and the `Dispatch` as the router.
-
-A reader over a foreign log must keep the same visibility rule as a Monotonic store (see above): once an event with counter N can be read, no event with a lower counter may appear later. A projector never looks back past its cursor, so a late event with a lower counter is skipped with no error. A `BIGSERIAL` column written by concurrent transactions can break this rule, and so can a timestamp that arrives late through buffering or retries. A single writer is safe. Otherwise, serialize the inserts or only expose events older than a safe watermark.
+Everything else works the same way: `Drain`, `Drive`, `RequestTruncate` to rebuild, and Prometheus metrics. A reader over a foreign log must keep the same visibility rule as a Monotonic store (see above): once an event with counter `N` can be read, no event with a lower counter may appear later. If an event with a lower counter did appear later, it would be permanently skipped by the projector unless it is truncated and replayed from scratch.
 
 ## Benchmarks
 
