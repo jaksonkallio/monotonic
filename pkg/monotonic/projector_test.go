@@ -1023,9 +1023,9 @@ func TestProjector_DriveResetsBackoffAfterSuccess(t *testing.T) {
 		t.Fatalf("Drive returned %v, want context.DeadlineExceeded", err)
 	}
 
-	// Two failures, each looked up twice (once to log retry_in, once to wait). Both must sit at
-	// step 1: if the counter did not reset, the second failure would report step 2.
-	want := []int{1, 1, 1, 1}
+	// Two failures, each looked up once and used for both the retry_in log and the wait. Both must
+	// sit at step 1: if the counter did not reset, the second failure would report step 2.
+	want := []int{1, 1}
 	if len(attempts) != len(want) {
 		t.Fatalf("backoff lookups = %v, want %v", attempts, want)
 	}

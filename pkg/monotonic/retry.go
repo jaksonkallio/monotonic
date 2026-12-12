@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"time"
 )
 
@@ -29,9 +30,10 @@ func NewRetry(maxAttempts int, backoff BackoffFn) *Retry {
 	}
 }
 
-// NewSensibleDefaultRetry returns a Retry with a reasonable default configuration suitable for most use cases
+// NewSensibleDefaultRetry returns a Retry with a reasonable default configuration suitable for most use cases.
+// The backoff is jittered so that writers that collided once do not retry in lockstep and collide again.
 func NewSensibleDefaultRetry() *Retry {
-	return NewRetry(5, ExponentialBackoff(100*time.Millisecond))
+	return NewRetry(5, WithJitter(ExponentialBackoff(100*time.Millisecond)))
 }
 
 // WaitForNextAttempt waits for the appropriate backoff duration before the next retry attempt.
@@ -99,4 +101,27 @@ func ExponentialBackoff(baseDelay time.Duration) BackoffFn {
 		}
 		return baseDelay * time.Duration(math.Pow(2, float64(nextAttemptCounter-1)))
 	}
+}
+
+// WithJitter wraps backoff so each wait is a random duration between half and all of what backoff returns.
+//
+// Without jitter, callers that failed together wait exactly as long as each other and retry together, so contending writers keep colliding on every attempt.
+// Spreading the waits breaks that up.
+// The lower half is kept fixed rather than letting the wait drop to zero, so the backoff still grows on average and a retry loop never spins without waiting.
+// A non-positive wait passes through unchanged, so an immediate first attempt stays immediate.
+//
+// The result is random, so call it once per attempt and use that value for both logging and waiting.
+func WithJitter(backoff BackoffFn) BackoffFn {
+	return func(nextAttemptCounter int) time.Duration {
+		return jitter(backoff(nextAttemptCounter))
+	}
+}
+
+// jitter returns a random duration in [d - d/2, d], or d itself when d is non-positive.
+func jitter(d time.Duration) time.Duration {
+	if d <= 0 {
+		return d
+	}
+	half := d / 2
+	return d - half + time.Duration(rand.Int64N(int64(half)+1))
 }
