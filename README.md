@@ -109,7 +109,7 @@ func main() {
 	// Build a per-account projection of holder and balance, then catch up on every event in the store.
 	// Projections need some "backend" implementation... here we're using an in-memory projection, but production typically would use a Postgres backend.
 	summaries := m.NewInMemoryProjection[AccountSummary]()
-	projector, _ := m.NewProjector(ctx, "account-summary", store, NewAccountSummaryDispatch(), summaries, 0)
+	projector, _ := m.NewProjector("account-summary", store, NewAccountSummaryDispatch(), summaries, 0)
 	projector.Update(ctx)
 
 	// | key   | HolderName | Balance | Closed |
@@ -281,6 +281,40 @@ Without this, the failure case example would be:
 5. Event log reader sets its new cursor to the latest event it saw, global counter 101.
 6. Tx A commits
 7. Event log readers permanently skipped event with global counter 100, never having been read.
+
+## Projecting Streams Monotonic Didn't Write
+
+The projector doesn't need a Monotonic `Store`. `NewStreamProjector` takes any `EventLogReader[E]`, so you can use Monotonic only for its projectors over an event log some other system writes, such as a plain Postgres table of in-game events.
+
+```go
+// Your own event type. The only requirement is a cursor: unique, and increasing in the order events are returned.
+type GameEvent struct {
+	OccurredAtMillis int64
+	Player           string
+	Points           int
+}
+
+func (e GameEvent) ProjectorCounter() int64 { return e.OccurredAtMillis }
+
+// GameEventLogReader implements m.EventLogReader[GameEvent].
+func (s GameEventLogReader) LoadEvents(ctx context.Context, afterCounter int64, limit int) ([]GameEvent, error) {
+	// SELECT ... FROM game_events WHERE occurred_at_ms > $1 ORDER BY occurred_at_ms LIMIT $2
+}
+
+router := m.NewFuncRouter(func(ctx context.Context, tx pgx.Tx, e GameEvent) error {
+	_, err := tx.Exec(ctx, `INSERT INTO scores ... ON CONFLICT ... DO UPDATE ...`, e.Player, e.Points)
+	return err
+}).OnTruncate(func(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, `TRUNCATE scores`)
+	return err
+})
+
+projector, err := m.NewStreamProjector("player-scores", GameEventLogReader{pool}, router, pgstore.NewProjectorBackend(pool), 0)
+```
+
+Everything else works the same way: `Drain`, `Drive`, `RequestTruncate` to rebuild, and the metrics. `WithInitialCounterForward` also needs the reader to implement `HeadReader` (`MaxCounter`), and `NewStreamProjector` returns `ErrHeadReaderRequired` if it doesn't. `NewProjector` is this same projector, with the aggregate `Store` adapted as the reader and the `Dispatch` as the router.
+
+A reader over a foreign log must keep the same visibility rule as a Monotonic store (see above): once an event with counter N can be read, no event with a lower counter may appear later. A projector never looks back past its cursor, so a late event with a lower counter is skipped with no error. A `BIGSERIAL` column written by concurrent transactions can break this rule, and so can a timestamp that arrives late through buffering or retries. A single writer is safe. Otherwise, serialize the inserts or only expose events older than a safe watermark.
 
 ## Benchmarks
 
