@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -151,6 +152,79 @@ func (s *Store) Append(ctx context.Context, events ...monotonic.AggregateEvent) 
 	}
 
 	return tx.Commit(ctx)
+}
+
+// AppendNext appends events, assigning each the next counter for its aggregate.
+//
+// It cannot conflict with another writer because it reads each aggregate's current counter only after taking the global ordering lock that every Append and AppendNext holds until commit.
+// Under the default READ COMMITTED isolation each statement sees everything committed before it started, so the counter read here includes the previous lock holder's writes.
+// A pool configured for REPEATABLE READ or SERIALIZABLE would read a snapshot taken before the lock was granted, and could then fail with ErrCounterConflict.
+func (s *Store) AppendNext(ctx context.Context, pending ...monotonic.PendingEvent) ([]monotonic.AggregateEvent, error) {
+	if len(pending) == 0 {
+		return nil, nil
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, globalOrderLockClass, globalOrderLockKey); err != nil {
+		return nil, fmt.Errorf("acquire global order lock: %w", err)
+	}
+
+	type aggKey struct{ typ, id string }
+	nextCounters := make(map[aggKey]int64)
+	acceptedAt := time.Now()
+	events := make([]monotonic.AggregateEvent, len(pending))
+
+	for i, pe := range pending {
+		key := aggKey{pe.AggregateType, pe.AggregateID}
+		next, ok := nextCounters[key]
+		if !ok {
+			current, err := currentMaxCounter(ctx, tx, pe.AggregateType, pe.AggregateID)
+			if err != nil {
+				return nil, fmt.Errorf("get current counter: %w", err)
+			}
+			next = current + 1
+		}
+		nextCounters[key] = next + 1
+
+		ae := monotonic.AggregateEvent{
+			AggregateType: pe.AggregateType,
+			AggregateID:   pe.AggregateID,
+			Event: monotonic.AcceptedEvent{
+				Event:      pe.Event,
+				AcceptedAt: acceptedAt,
+				Counter:    next,
+			},
+		}
+		if err := tx.QueryRow(ctx,
+			`INSERT INTO events (aggregate_type, aggregate_id, counter, event_type, payload, accepted_at)
+			 VALUES ($1, $2, $3, $4, $5, $6)
+			 RETURNING global_counter, accepted_at`,
+			ae.AggregateType, ae.AggregateID,
+			ae.Event.Counter, ae.Event.Type,
+			payloadBytes(ae.Event.Payload), ae.Event.AcceptedAt,
+		).Scan(&ae.Event.GlobalCounter, &ae.Event.AcceptedAt); err != nil {
+			var pgErr *pgconn.PgError
+			// Only reachable if something writes to events without holding the global ordering lock, or the pool is not READ COMMITTED.
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+				return nil, fmt.Errorf(
+					"%w for %s/%s counter %d (events written without the global ordering lock?)",
+					monotonic.ErrCounterConflict, ae.AggregateType, ae.AggregateID, ae.Event.Counter,
+				)
+			}
+			return nil, fmt.Errorf("insert event: %w", err)
+		}
+		events[i] = ae
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit: %w", err)
+	}
+	return events, nil
 }
 
 // MaxGlobalCounter returns the global counter of the most recently appended event, or 0 if the table is empty.

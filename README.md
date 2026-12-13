@@ -264,6 +264,7 @@ func applyAccountClosed(ctx context.Context, tx *m.InMemoryProjectionTx[AccountS
 
 You can implement your own store as long as the store is capable of enforcing:
 - Per-aggregate atomic read-then-insert of dense counters.
+- Assigning the next per-aggregate counter itself for `AppendNext`, without ever handing two writers the same counter.
 - Committing global counter values in an order that matches visibility order of the global counters. That is, once a reader can see counter N, nothing below N may become visible later.
 - Global counters are strictly increasing (gaps are okay for global counters).
 
@@ -281,6 +282,22 @@ Without this, the failure case example would be:
 5. Event log reader sets its new cursor to the latest event it saw, global counter 101.
 6. Tx A commits
 7. Event log readers permanently skipped event with global counter 100, never having been read.
+
+## Appending Without an Aggregate
+
+Not every event log has invariants to enforce. If you're capturing events from somewhere else, such as a game server's event feed or a webhook, there's no `ShouldAccept` to run and no reason to hydrate anything. `Store.AppendNext` appends events directly and assigns each one the next counter for its aggregate:
+
+```go
+stored, err := store.AppendNext(ctx,
+	m.PendingEvent{AggregateType: "match", AggregateID: "m1", Event: m.NewEvent("scored", Scored{Player: "ana", Points: 3})},
+	m.PendingEvent{AggregateType: "match", AggregateID: "m2", Event: m.NewEvent("scored", Scored{Player: "ben", Points: 5})},
+)
+// stored holds each event with its assigned Counter, GlobalCounter and AcceptedAt.
+```
+
+Here the aggregate type and ID work as a structured partition key. A batch is atomic, can span several aggregates, and gets consecutive counters per aggregate in the order given. Concurrent `AppendNext` calls never conflict, so there's no retry loop.
+
+The events are ordinary Monotonic events: projectors read them through the same `Dispatch` handlers, and an aggregate with real invariants can share a partition with an appender (it catches up on appended events before checking its next invariant). What you give up is deduplication. Calling `AppendNext` twice with the same events appends them twice, so not re-sending events it has already written is the writer's job.
 
 ## Projecting Event Logs Monotonic Didn't Write
 
