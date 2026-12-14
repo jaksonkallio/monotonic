@@ -20,9 +20,11 @@ func TestAppendNext_AssignsCountersAndMatchesWhatIsStored(t *testing.T) {
 
 	appendTestEvent(t, store, "a", 1, "did")
 
+	// JSONB keeps only the last of duplicate keys and reformats what it stores, so the returned payload must be read back rather than echoed.
+	duplicateKeys := monotonic.PendingEvent{AggregateType: "thing", AggregateID: "b", Event: monotonic.Event{Type: "did", Payload: json.RawMessage(`{"n":1,"n":2}`)}}
 	stored, err := store.AppendNext(ctx,
 		pending("a", "did", map[string]int{"n": 1}),
-		pending("b", "did", map[string]int{"n": 2}),
+		duplicateKeys,
 		pending("a", "did", map[string]int{"n": 3}),
 	)
 	if err != nil {
@@ -50,12 +52,13 @@ func TestAppendNext_AssignsCountersAndMatchesWhatIsStored(t *testing.T) {
 		if s.AggregateID != l.AggregateID || s.Event.Counter != l.Event.Counter || s.Event.GlobalCounter != l.Event.GlobalCounter || !s.Event.AcceptedAt.Equal(l.Event.AcceptedAt) {
 			t.Errorf("event %d: returned %+v, loaded %+v", i, s, l)
 		}
-		var sp, lp map[string]int
-		json.Unmarshal(s.Event.Payload, &sp)
-		json.Unmarshal(l.Event.Payload, &lp)
-		if sp["n"] != lp["n"] {
-			t.Errorf("event %d payload: returned %v, loaded %v", i, sp, lp)
+		if string(s.Event.Payload) != string(l.Event.Payload) {
+			t.Errorf("event %d payload: returned %s, loaded %s", i, s.Event.Payload, l.Event.Payload)
 		}
+	}
+	var dup map[string]int
+	if err := json.Unmarshal(stored[1].Event.Payload, &dup); err != nil || dup["n"] != 2 {
+		t.Errorf("duplicate-key payload returned as %s, want the stored value n=2", stored[1].Event.Payload)
 	}
 }
 

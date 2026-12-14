@@ -140,9 +140,11 @@ func (s *Store) Append(ctx context.Context, events ...monotonic.AggregateEvent) 
 		)
 	}
 	if err := execInsertBatch(ctx, tx, batch, events, func(_ int, row pgx.Row) error {
+		// Append returns nothing to its caller, so the stored values are read only to consume the row.
 		var globalCounter int64
+		var payload []byte
 		var acceptedAt time.Time
-		return row.Scan(&globalCounter, &acceptedAt)
+		return row.Scan(&globalCounter, &payload, &acceptedAt)
 	}, "concurrent write detected"); err != nil {
 		return err
 	}
@@ -209,8 +211,14 @@ func (s *Store) AppendNext(ctx context.Context, pending ...monotonic.PendingEven
 		)
 	}
 	// A unique violation is only reachable if something writes to events without holding the global ordering lock, or the pool is not READ COMMITTED.
+	// The payload is read back too, because JSONB normalizes it (whitespace, key order, duplicate keys) and the returned event must match what later reads see.
 	if err := execInsertBatch(ctx, tx, batch, events, func(i int, row pgx.Row) error {
-		return row.Scan(&events[i].Event.GlobalCounter, &events[i].Event.AcceptedAt)
+		var payload []byte
+		if err := row.Scan(&events[i].Event.GlobalCounter, &payload, &events[i].Event.AcceptedAt); err != nil {
+			return err
+		}
+		events[i].Event.Payload = storedPayload(payload)
+		return nil
 	}, "events written without the global ordering lock?"); err != nil {
 		return nil, err
 	}
@@ -302,7 +310,7 @@ func (s *Store) LoadGlobalEvents(ctx context.Context, filters []monotonic.EventF
 // insertEventSQL inserts one event and returns what the database assigned or stored for it.
 const insertEventSQL = `INSERT INTO events (aggregate_type, aggregate_id, counter, event_type, payload, accepted_at)
 	VALUES ($1, $2, $3, $4, $5, $6)
-	RETURNING global_counter, accepted_at`
+	RETURNING global_counter, payload, accepted_at`
 
 // execInsertBatch sends a batch of insertEventSQL statements, one per event in the same order, and passes each result row to scan.
 // A unique violation becomes ErrCounterConflict naming the event that caused it, with conflictHint saying how it could have happened.
@@ -336,6 +344,14 @@ func currentMaxCounter(ctx context.Context, tx pgx.Tx, aggregateType, aggregateI
 		aggregateType, aggregateID,
 	).Scan(&maxCounter)
 	return maxCounter, err
+}
+
+// storedPayload converts a payload read from the events table, keeping a NULL payload as nil.
+func storedPayload(p []byte) json.RawMessage {
+	if p == nil {
+		return nil
+	}
+	return json.RawMessage(p)
 }
 
 // payloadBytes returns nil for empty/null payloads, otherwise the raw bytes.
