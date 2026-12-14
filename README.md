@@ -285,7 +285,7 @@ Without this, the failure case example would be:
 
 ## Appending Without an Aggregate
 
-If you don't have any invariants to enforce and just want to use Monotonic as an append-only log store, that's possible by directly calling `AppendNext` on the `Store` implementations. This avoids the hydration step at the cost of invariant enforcement and optimistic concurrency controls. `AppendNext` batches are atomic and can span several aggregates. The events are ordinary Monotonic events.
+If you don't have any invariants to enforce and just want to use Monotonic as an append-only log store, that's possible by directly calling `AppendNext` (or `AppendNextTx` with Postgres store implementation) on the `Store`. This avoids the hydration step at the cost of invariant enforcement and optimistic concurrency controls. `AppendNext` batches are atomic and can span several aggregates. The events are ordinary Monotonic events.
 
 ```go
 stored, err := store.AppendNext(ctx,

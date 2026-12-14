@@ -152,21 +152,55 @@ func (s *Store) Append(ctx context.Context, events ...monotonic.AggregateEvent) 
 	return tx.Commit(ctx)
 }
 
-// AppendNext appends events, assigning each the next counter for its aggregate.
-//
-// It cannot conflict with another writer because it reads each aggregate's current counter only after taking the global ordering lock that every Append and AppendNext holds until commit.
-// Under the default READ COMMITTED isolation each statement sees everything committed before it started, so the counter read here includes the previous lock holder's writes.
-// A pool configured for REPEATABLE READ or SERIALIZABLE would read a snapshot taken before the lock was granted, and could then fail with ErrCounterConflict.
+// ErrNotReadCommitted is returned by AppendNextTx when the transaction it is given is not at READ COMMITTED isolation.
+var ErrNotReadCommitted = errors.New("transaction isolation must be READ COMMITTED")
+
+// AppendNext appends events in a transaction of its own, assigning each the next counter for its aggregate; see AppendNextTx.
 func (s *Store) AppendNext(ctx context.Context, pending ...monotonic.PendingEvent) ([]monotonic.AggregateEvent, error) {
 	if len(pending) == 0 {
 		return nil, nil
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	// Pinned explicitly so AppendNext does not depend on how the pool's default isolation is configured.
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return nil, fmt.Errorf("begin tx: %w", err)
 	}
 	defer tx.Rollback(ctx)
+
+	events, err := s.AppendNextTx(ctx, tx, pending...)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit: %w", err)
+	}
+	return events, nil
+}
+
+// AppendNextTx is AppendNext inside a transaction the caller owns, so events can be appended atomically with the caller's own writes in the same database.
+// The events exist only once the caller commits: a rollback discards them, and projectors cannot see them before then.
+//
+// It cannot conflict with another writer because it reads each aggregate's current counter only after taking the global ordering lock that every Append and AppendNext holds until commit.
+// That depends on READ COMMITTED isolation, where each statement sees everything committed before it started, so the counter read includes the previous lock holder's writes.
+// Under REPEATABLE READ or SERIALIZABLE the snapshot could predate the lock, so tx must be READ COMMITTED or AppendNextTx returns ErrNotReadCommitted without appending anything.
+//
+// The lock is held until tx ends and blocks every other writer to the store, so call AppendNextTx as the last statement before committing.
+// Taking row locks after it also risks deadlocking with a transaction that took those rows first and is waiting for the global lock.
+// If it returns any other error the transaction is aborted, and the caller must roll it back.
+func (s *Store) AppendNextTx(ctx context.Context, tx pgx.Tx, pending ...monotonic.PendingEvent) ([]monotonic.AggregateEvent, error) {
+	if len(pending) == 0 {
+		return nil, nil
+	}
+
+	// Checked before taking the lock, so this round trip does not lengthen the time other writers wait.
+	var isolation string
+	if err := tx.QueryRow(ctx, `SELECT current_setting('transaction_isolation')`).Scan(&isolation); err != nil {
+		return nil, fmt.Errorf("read transaction isolation: %w", err)
+	}
+	if isolation != "read committed" {
+		return nil, fmt.Errorf("%w, got %s", ErrNotReadCommitted, strings.ToUpper(isolation))
+	}
 
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, globalOrderLockClass, globalOrderLockKey); err != nil {
 		return nil, fmt.Errorf("acquire global order lock: %w", err)
@@ -210,7 +244,7 @@ func (s *Store) AppendNext(ctx context.Context, pending ...monotonic.PendingEven
 			payloadBytes(ae.Event.Payload), ae.Event.AcceptedAt,
 		)
 	}
-	// A unique violation is only reachable if something writes to events without holding the global ordering lock, or the pool is not READ COMMITTED.
+	// A unique violation is only reachable if something writes to events without holding the global ordering lock.
 	// The payload is read back too, because JSONB normalizes it (whitespace, key order, duplicate keys) and the returned event must match what later reads see.
 	if err := execInsertBatch(ctx, tx, batch, events, func(i int, row pgx.Row) error {
 		var payload []byte
@@ -223,9 +257,6 @@ func (s *Store) AppendNext(ctx context.Context, pending ...monotonic.PendingEven
 		return nil, err
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("commit: %w", err)
-	}
 	return events, nil
 }
 

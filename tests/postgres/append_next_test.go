@@ -3,11 +3,14 @@ package postgres_integration_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jaksonkallio/monotonic/pkg/monotonic"
+	pgstore "github.com/jaksonkallio/monotonic/pkg/store/postgres"
 )
 
 func pending(aggID, eventType string, payload any) monotonic.PendingEvent {
@@ -228,5 +231,101 @@ func TestAppendNext_CaptureAndProject(t *testing.T) {
 	}
 	if got := projectedTotal(t, "captured_scores"); got != 11 {
 		t.Errorf("total after rebuild = %d, want 11", got)
+	}
+}
+
+// TestAppendNextTx_CommitsWithCallerWrites covers the reason AppendNextTx exists: appended events and the caller's own writes commit together.
+func TestAppendNextTx_CommitsWithCallerWrites(t *testing.T) {
+	ctx := context.Background()
+	store := testStore(t)
+	resetProjectionTable(t, "append_tx_side")
+
+	tx, err := sharedPool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `INSERT INTO append_tx_side (k, n) VALUES ('ana', 3)`); err != nil {
+		t.Fatalf("caller write: %v", err)
+	}
+	stored, err := store.AppendNextTx(ctx, tx, pending("a", "did", map[string]int{"n": 3}))
+	if err != nil {
+		t.Fatalf("AppendNextTx: %v", err)
+	}
+
+	// Nothing is visible outside the transaction until it commits.
+	if loaded, _ := store.LoadAggregateEvents(ctx, "thing", "a", 0); len(loaded) != 0 {
+		t.Fatalf("saw %d events before commit, want 0", len(loaded))
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	loaded, err := store.LoadGlobalEvents(ctx, []monotonic.EventFilter{{AggregateType: "thing"}}, 0, 0)
+	if err != nil {
+		t.Fatalf("LoadGlobalEvents: %v", err)
+	}
+	if len(loaded) != 1 || loaded[0].Event.GlobalCounter != stored[0].Event.GlobalCounter || loaded[0].Event.Counter != 1 {
+		t.Fatalf("loaded %+v, want the one event AppendNextTx returned (%+v)", loaded, stored)
+	}
+	if got := projectedTotal(t, "append_tx_side"); got != 3 {
+		t.Errorf("caller's row total = %d, want 3", got)
+	}
+}
+
+func TestAppendNextTx_RollbackDiscardsBoth(t *testing.T) {
+	ctx := context.Background()
+	store := testStore(t)
+	resetProjectionTable(t, "append_tx_side")
+
+	tx, err := sharedPool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO append_tx_side (k, n) VALUES ('ana', 3)`); err != nil {
+		t.Fatalf("caller write: %v", err)
+	}
+	if _, err := store.AppendNextTx(ctx, tx, pending("a", "did", nil)); err != nil {
+		t.Fatalf("AppendNextTx: %v", err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+
+	if got := projectedTotal(t, "append_tx_side"); got != 0 {
+		t.Errorf("caller's row total = %d after rollback, want 0", got)
+	}
+	// The rolled-back event's counter was never claimed, so the next append reuses it.
+	stored, err := store.AppendNext(ctx, pending("a", "did", nil))
+	if err != nil {
+		t.Fatalf("AppendNext: %v", err)
+	}
+	if got := stored[0].Event.Counter; got != 1 {
+		t.Errorf("counter after rollback = %d, want 1", got)
+	}
+}
+
+// TestAppendNextTx_RejectsRepeatableRead covers the isolation guard, and that it runs before the global lock is taken,
+// so a rejected transaction left open does not block other writers.
+func TestAppendNextTx_RejectsRepeatableRead(t *testing.T) {
+	ctx := context.Background()
+	store := testStore(t)
+
+	tx, err := sharedPool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer tx.Rollback(ctx)
+
+	_, err = store.AppendNextTx(ctx, tx, pending("a", "did", nil))
+	if !errors.Is(err, pgstore.ErrNotReadCommitted) {
+		t.Fatalf("AppendNextTx under REPEATABLE READ err = %v, want ErrNotReadCommitted", err)
+	}
+
+	// tx is still open; another writer must not be waiting on a lock it took.
+	writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if _, err := store.AppendNext(writeCtx, pending("b", "did", nil)); err != nil {
+		t.Fatalf("AppendNext while the rejected transaction is open: %v", err)
 	}
 }
