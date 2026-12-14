@@ -285,21 +285,16 @@ Without this, the failure case example would be:
 
 ## Appending Without an Aggregate
 
-Not every event log has invariants to enforce. If you're capturing events from somewhere else, such as a game server's event feed or a webhook, there's no `ShouldAccept` to run and no reason to hydrate anything. `Store.AppendNext` appends events directly and assigns each one the next counter for its aggregate:
+If you don't have any invariants to enforce and just want to use Monotonic as an append-only log store, that's possible by directly calling `AppendNext` on the `Store` implementations. This avoids the hydration step at the cost of invariant enforcement and optimistic concurrency controls. `AppendNext` batches are atomic and can span several aggregates. The events are ordinary Monotonic events.
 
 ```go
 stored, err := store.AppendNext(ctx,
 	m.PendingEvent{AggregateType: "match", AggregateID: "m1", Event: m.NewEvent("scored", Scored{Player: "ana", Points: 3})},
 	m.PendingEvent{AggregateType: "match", AggregateID: "m2", Event: m.NewEvent("scored", Scored{Player: "ben", Points: 5})},
 )
-// stored holds each event with its assigned Counter, GlobalCounter and AcceptedAt.
 ```
 
-Here the aggregate type and ID work as a structured partition key. A batch is atomic, can span several aggregates, and gets consecutive counters per aggregate in the order given. Concurrent `AppendNext` calls never conflict, so there's no retry loop.
-
-The events are ordinary Monotonic events: projectors read them through the same `Dispatch` handlers, and an aggregate with real invariants can share a partition with an appender (it catches up on appended events before checking its next invariant). What you give up is deduplication. Calling `AppendNext` twice with the same events appends them twice, so not re-sending events it has already written is the writer's job.
-
-## Projecting Event Logs Monotonic Didn't Write
+## Projecting Foreign Event Logs
 
 The projector doesn't need a Monotonic `Store`. `NewStreamProjector` takes any `EventLogReader[E]`, so you can use Monotonic only for its projector capability. Useful for projecting over an arbitrary event log, such as a Postgres table.
 
