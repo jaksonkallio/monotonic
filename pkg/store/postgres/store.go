@@ -95,20 +95,13 @@ func (s *Store) Append(ctx context.Context, events ...monotonic.AggregateEvent) 
 	}
 	defer tx.Rollback(ctx)
 
-	type aggKey struct{ typ, id string }
-	currentCounters := make(map[aggKey]int64)
-
-	// Load each distinct aggregate's current max counter once.
-	for _, ae := range events {
-		key := aggKey{ae.AggregateType, ae.AggregateID}
-		if _, ok := currentCounters[key]; ok {
-			continue
-		}
-		maxCounter, err := currentMaxCounter(ctx, tx, ae.AggregateType, ae.AggregateID)
-		if err != nil {
-			return fmt.Errorf("get current counter: %w", err)
-		}
-		currentCounters[key] = maxCounter
+	keys := make([]aggKey, len(events))
+	for i, ae := range events {
+		keys[i] = aggKey{ae.AggregateType, ae.AggregateID}
+	}
+	currentCounters, err := currentMaxCounters(ctx, tx, keys)
+	if err != nil {
+		return fmt.Errorf("get current counters: %w", err)
 	}
 
 	// Validate all event counters are sequential before inserting.
@@ -201,22 +194,22 @@ func (s *Store) AppendNextTx(ctx context.Context, tx pgx.Tx, pending ...monotoni
 		return nil, fmt.Errorf("acquire global order lock: %w", err)
 	}
 
-	type aggKey struct{ typ, id string }
-	nextCounters := make(map[aggKey]int64)
+	// One round trip for every aggregate's counter, since this runs while holding the global ordering lock.
+	keys := make([]aggKey, len(pending))
+	for i, pe := range pending {
+		keys[i] = aggKey{pe.AggregateType, pe.AggregateID}
+	}
+	lastCounters, err := currentMaxCounters(ctx, tx, keys)
+	if err != nil {
+		return nil, fmt.Errorf("get current counters: %w", err)
+	}
+
 	acceptedAt := time.Now()
 	events := make([]monotonic.AggregateEvent, len(pending))
-
 	for i, pe := range pending {
-		key := aggKey{pe.AggregateType, pe.AggregateID}
-		next, ok := nextCounters[key]
-		if !ok {
-			current, err := currentMaxCounter(ctx, tx, pe.AggregateType, pe.AggregateID)
-			if err != nil {
-				return nil, fmt.Errorf("get current counter: %w", err)
-			}
-			next = current + 1
-		}
-		nextCounters[key] = next + 1
+		// lastCounters advances as counters are assigned, so events for the same aggregate get consecutive counters in the order given.
+		lastCounters[keys[i]]++
+		next := lastCounters[keys[i]]
 
 		events[i] = monotonic.AggregateEvent{
 			AggregateType: pe.AggregateType,
@@ -372,14 +365,46 @@ func execInsertBatch(ctx context.Context, tx pgx.Tx, batch *pgx.Batch, events []
 	return nil
 }
 
-// currentMaxCounter returns the current maximum counter for an aggregate, or 0 if none exist.
-func currentMaxCounter(ctx context.Context, tx pgx.Tx, aggregateType, aggregateID string) (int64, error) {
-	var maxCounter int64
-	err := tx.QueryRow(ctx,
-		`SELECT COALESCE(MAX(counter), 0) FROM events WHERE aggregate_type = $1 AND aggregate_id = $2`,
-		aggregateType, aggregateID,
-	).Scan(&maxCounter)
-	return maxCounter, err
+// aggKey identifies one aggregate's history in the events table.
+type aggKey struct{ typ, id string }
+
+// currentMaxCounters returns the current maximum counter of each distinct aggregate in keys, with 0 for one that has no events, in a single query.
+// The lateral subquery lets each MAX be answered from the end of idx_events_aggregate rather than by scanning the aggregate's history.
+func currentMaxCounters(ctx context.Context, tx pgx.Tx, keys []aggKey) (map[aggKey]int64, error) {
+	counters := make(map[aggKey]int64, len(keys))
+	var types, ids []string
+	for _, k := range keys {
+		if _, ok := counters[k]; ok {
+			continue
+		}
+		counters[k] = 0
+		types = append(types, k.typ)
+		ids = append(ids, k.id)
+	}
+
+	rows, err := tx.Query(ctx, `
+		SELECT k.aggregate_type, k.aggregate_id, COALESCE(m.max_counter, 0)
+		FROM unnest($1::text[], $2::text[]) AS k(aggregate_type, aggregate_id)
+		CROSS JOIN LATERAL (
+			SELECT MAX(e.counter) AS max_counter
+			FROM events e
+			WHERE e.aggregate_type = k.aggregate_type AND e.aggregate_id = k.aggregate_id
+		) m`,
+		types, ids,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k aggKey
+		var maxCounter int64
+		if err := rows.Scan(&k.typ, &k.id, &maxCounter); err != nil {
+			return nil, err
+		}
+		counters[k] = maxCounter
+	}
+	return counters, rows.Err()
 }
 
 // storedPayload converts a payload read from the events table, keeping a NULL payload as nil.

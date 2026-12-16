@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -62,6 +63,41 @@ func TestAppendNext_AssignsCountersAndMatchesWhatIsStored(t *testing.T) {
 	var dup map[string]int
 	if err := json.Unmarshal(stored[1].Event.Payload, &dup); err != nil || dup["n"] != 2 {
 		t.Errorf("duplicate-key payload returned as %s, want the stored value n=2", stored[1].Event.Payload)
+	}
+}
+
+// TestAppendNext_ManyAggregatesInOneBatch covers reading every aggregate's counter in one query:
+// each of many aggregates, with differing existing histories and events interleaved in the batch, must continue from its own last counter.
+func TestAppendNext_ManyAggregatesInOneBatch(t *testing.T) {
+	ctx := context.Background()
+	store := testStore(t)
+
+	const aggregates = 100
+	existing := func(i int) int { return i % 3 }
+	for i := range aggregates {
+		for c := 1; c <= existing(i); c++ {
+			appendTestEvent(t, store, fmt.Sprintf("agg-%d", i), int64(c), "did")
+		}
+	}
+
+	// Two rounds over every aggregate, so each aggregate's two events are separated by all the others.
+	var batch []monotonic.PendingEvent
+	for range 2 {
+		for i := range aggregates {
+			batch = append(batch, pending(fmt.Sprintf("agg-%d", i), "did", nil))
+		}
+	}
+	stored, err := store.AppendNext(ctx, batch...)
+	if err != nil {
+		t.Fatalf("AppendNext: %v", err)
+	}
+
+	for j, e := range stored {
+		i, round := j%aggregates, j/aggregates
+		want := int64(existing(i) + round + 1)
+		if e.AggregateID != fmt.Sprintf("agg-%d", i) || e.Event.Counter != want {
+			t.Fatalf("stored[%d] = %s counter %d, want agg-%d counter %d", j, e.AggregateID, e.Event.Counter, i, want)
+		}
 	}
 }
 
