@@ -128,17 +128,8 @@ func TestAppendNext_ConcurrentWritersNeverConflict(t *testing.T) {
 	}
 
 	for id, want := range map[string]int{"hot": writers * 2, "warm": writers} {
-		events, err := store.LoadAggregateEvents(ctx, "thing", id, 0)
-		if err != nil {
-			t.Fatalf("LoadAggregateEvents %s: %v", id, err)
-		}
-		if len(events) != want {
-			t.Fatalf("%s has %d events, want %d", id, len(events), want)
-		}
-		for i, e := range events {
-			if e.Counter != int64(i+1) {
-				t.Fatalf("%s event %d has counter %d, want %d", id, i, e.Counter, i+1)
-			}
+		if got := assertDenseAndGloballyOrdered(t, "thing", id); got != want {
+			t.Fatalf("%s has %d events, want %d", id, got, want)
 		}
 	}
 }
