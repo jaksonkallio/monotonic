@@ -131,6 +131,7 @@ func (s *Store) Append(ctx context.Context, events ...monotonic.AggregateEvent) 
 	}
 
 	// One round trip for all inserts, since they run while holding the global ordering lock.
+	// Append returns nothing to its caller, so the inserts return nothing either, rather than sending every payload back while other writers wait.
 	batch := &pgx.Batch{}
 	for _, ae := range events {
 		batch.Queue(insertEventSQL,
@@ -139,13 +140,7 @@ func (s *Store) Append(ctx context.Context, events ...monotonic.AggregateEvent) 
 			payloadBytes(ae.Event.Payload), ae.Event.AcceptedAt,
 		)
 	}
-	if err := execInsertBatch(ctx, tx, batch, events, func(_ int, row pgx.Row) error {
-		// Append returns nothing to its caller, so the stored values are read only to consume the row.
-		var globalCounter int64
-		var payload []byte
-		var acceptedAt time.Time
-		return row.Scan(&globalCounter, &payload, &acceptedAt)
-	}, "concurrent write detected"); err != nil {
+	if err := execInsertBatch(ctx, tx, batch, events, nil, "concurrent write detected"); err != nil {
 		return err
 	}
 
@@ -238,7 +233,7 @@ func (s *Store) AppendNextTx(ctx context.Context, tx pgx.Tx, pending ...monotoni
 	// Batch results come back in queue order, so each row's global counter lands on the event that produced it.
 	batch := &pgx.Batch{}
 	for _, ae := range events {
-		batch.Queue(insertEventSQL,
+		batch.Queue(insertEventReturningSQL,
 			ae.AggregateType, ae.AggregateID,
 			ae.Event.Counter, ae.Event.Type,
 			payloadBytes(ae.Event.Payload), ae.Event.AcceptedAt,
@@ -337,18 +332,27 @@ func (s *Store) LoadGlobalEvents(ctx context.Context, filters []monotonic.EventF
 	return result, rows.Err()
 }
 
-// currentMaxCounter returns the current maximum counter for an aggregate, or 0 if none exist.
-// insertEventSQL inserts one event and returns what the database assigned or stored for it.
+// insertEventSQL inserts one event.
 const insertEventSQL = `INSERT INTO events (aggregate_type, aggregate_id, counter, event_type, payload, accepted_at)
-	VALUES ($1, $2, $3, $4, $5, $6)
+	VALUES ($1, $2, $3, $4, $5, $6)`
+
+// insertEventReturningSQL inserts one event and returns what the database assigned or stored for it.
+const insertEventReturningSQL = insertEventSQL + `
 	RETURNING global_counter, payload, accepted_at`
 
-// execInsertBatch sends a batch of insertEventSQL statements, one per event in the same order, and passes each result row to scan.
+// execInsertBatch sends a batch of insert statements, one per event in the same order.
+// With a scan function, the statements must be insertEventReturningSQL and each result row is passed to scan; with nil, they must be insertEventSQL.
 // A unique violation becomes ErrCounterConflict naming the event that caused it, with conflictHint saying how it could have happened.
 func execInsertBatch(ctx context.Context, tx pgx.Tx, batch *pgx.Batch, events []monotonic.AggregateEvent, scan func(i int, row pgx.Row) error, conflictHint string) error {
 	results := tx.SendBatch(ctx, batch)
 	for i, ae := range events {
-		if err := scan(i, results.QueryRow()); err != nil {
+		var err error
+		if scan == nil {
+			_, err = results.Exec()
+		} else {
+			err = scan(i, results.QueryRow())
+		}
+		if err != nil {
 			// Close only to release the connection; err is what the caller needs, and Close would repeat it.
 			_ = results.Close()
 			var pgErr *pgconn.PgError
@@ -368,6 +372,7 @@ func execInsertBatch(ctx context.Context, tx pgx.Tx, batch *pgx.Batch, events []
 	return nil
 }
 
+// currentMaxCounter returns the current maximum counter for an aggregate, or 0 if none exist.
 func currentMaxCounter(ctx context.Context, tx pgx.Tx, aggregateType, aggregateID string) (int64, error) {
 	var maxCounter int64
 	err := tx.QueryRow(ctx,

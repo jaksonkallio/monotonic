@@ -282,6 +282,8 @@ func TestAppendNextTx_RollbackDiscardsBoth(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
+	// Releases the connection if a failure below exits before the explicit rollback; a no-op after it.
+	defer tx.Rollback(ctx)
 	if _, err := tx.Exec(ctx, `INSERT INTO append_tx_side (k, n) VALUES ('ana', 3)`); err != nil {
 		t.Fatalf("caller write: %v", err)
 	}
