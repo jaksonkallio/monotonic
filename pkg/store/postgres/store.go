@@ -258,6 +258,30 @@ func (s *Store) MaxGlobalCounter(ctx context.Context) (int64, error) {
 }
 
 func (s *Store) LoadGlobalEvents(ctx context.Context, filters []monotonic.EventFilter, afterGlobalCounter int64, limit int) ([]monotonic.AggregateEvent, error) {
+	return loadGlobalEvents(ctx, s.pool, filters, afterGlobalCounter, limit)
+}
+
+// LoadGlobalEventsTx is LoadGlobalEvents run inside tx, which must be connected to this store's database.
+// NewProjector uses it, through the projector's own transaction, when SharesTransactionsWith reports the backend shares this store's pool.
+func (s *Store) LoadGlobalEventsTx(ctx context.Context, tx pgx.Tx, filters []monotonic.EventFilter, afterGlobalCounter int64, limit int) ([]monotonic.AggregateEvent, error) {
+	return loadGlobalEvents(ctx, tx, filters, afterGlobalCounter, limit)
+}
+
+// SharesTransactionsWith reports whether backend is a ProjectorBackend on this store's connection pool.
+// Sharing a pool guarantees the same database, so its transactions can read the events table; and it is exactly when reading outside the projector's transaction can exhaust the pool.
+// Separate pools report false even if they reach the same database, which is safe: the projector's connection and the read's connection then come from different pools.
+func (s *Store) SharesTransactionsWith(backend any) bool {
+	b, ok := backend.(*ProjectorBackend)
+	return ok && b.pool == s.pool
+}
+
+// querier is what loadGlobalEvents needs, satisfied by both *pgxpool.Pool and pgx.Tx.
+type querier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+// loadGlobalEvents runs LoadGlobalEvents' query on q.
+func loadGlobalEvents(ctx context.Context, q querier, filters []monotonic.EventFilter, afterGlobalCounter int64, limit int) ([]monotonic.AggregateEvent, error) {
 	// $1 is always afterGlobalCounter; each filter becomes one OR-ed clause built from its non-empty fields AND-ed together.
 	args := []any{afterGlobalCounter}
 	var conditions []string
@@ -300,7 +324,7 @@ func (s *Store) LoadGlobalEvents(ctx context.Context, filters []monotonic.EventF
 		 ORDER BY global_counter%s`, filterClause, limitClause,
 	)
 
-	rows, err := s.pool.Query(ctx, query, args...)
+	rows, err := q.Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("load global events: %w", err)
 	}
@@ -415,4 +439,7 @@ func payloadBytes(p json.RawMessage) []byte {
 	return []byte(p)
 }
 
-var _ monotonic.Store = (*Store)(nil)
+var (
+	_ monotonic.Store                       = (*Store)(nil)
+	_ monotonic.TxGlobalEventLoader[pgx.Tx] = (*Store)(nil)
+)

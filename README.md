@@ -313,6 +313,11 @@ func (s GameEventLogReader) LoadEvents(ctx context.Context, afterCounter int64, 
 	// SELECT ... FROM game_events WHERE occurred_at_ms > $1 ORDER BY occurred_at_ms LIMIT $2
 }
 
+// LoadEventsTx implements m.TxEventLogReader[pgx.Tx, GameEvent]: the same query, run through the projector's transaction.
+func (s GameEventLogReader) LoadEventsTx(ctx context.Context, tx pgx.Tx, afterCounter int64, limit int) ([]GameEvent, error) {
+	// tx.Query(ctx, `SELECT ... FROM game_events WHERE occurred_at_ms > $1 ORDER BY occurred_at_ms LIMIT $2`, afterCounter, limit)
+}
+
 // Router is what "handles" log events into projection changes.
 router := m.NewFuncRouter(func(ctx context.Context, tx pgx.Tx, e GameEvent) error {
 	_, err := tx.Exec(ctx, `INSERT INTO scores ... ON CONFLICT ... DO UPDATE ...`, e.Player, e.Points)
@@ -326,6 +331,8 @@ projector, err := m.NewStreamProjector("player-scores", GameEventLogReader{pool}
 ```
 
 Everything else works the same way: `Drain`, `Drive`, `RequestTruncate` to rebuild, and Prometheus metrics. A reader over a foreign log must keep the same visibility rule as a Monotonic store (see above): once an event with counter `N` can be read, no event with a lower counter may appear later. If an event with a lower counter did appear later, it would be permanently skipped by the projector unless it is truncated and replayed from scratch.
+
+If your reader and the projector backend share a connection pool, as in the example above, implement `LoadEventsTx` too. `Update` holds a connection for its transaction while it loads events, so a reader that takes a second connection from the same pool can deadlock once as many projectors are updating as the pool has connections. With `LoadEventsTx`, the projector reads through the transaction it already holds. `NewProjector` does this automatically when the Postgres store and backend share a pool.
 
 Counters can start at 0 or 1, so a zero-based log like a Kafka partition needs no translation. A new projector starts at `BeforeFirstCounter` (-1), and its stored counter is always the last counter it applied, in the log's own numbering. If the reader implements `HeadReader` for `WithInitialCounterForward`, an empty zero-based log must report `BeforeFirstCounter` as its head rather than 0, or the first event will be skipped.
 

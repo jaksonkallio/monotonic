@@ -93,6 +93,8 @@ type StreamProjector[Tx ModificationTx, E Counted] struct {
 	name string
 	// reader is the event stream the projector reads from.
 	reader EventLogReader[E]
+	// txReader is reader when it can read through the projector's transaction, nil otherwise; see TxEventLogReader.
+	txReader TxEventLogReader[Tx, E]
 	// head reports the stream head for InitialCounterForward, nil when the reader cannot.
 	head HeadReader
 	// router applies each event to the projection.
@@ -137,12 +139,16 @@ func NewProjector[Tx ModificationTx](
 		return nil, fmt.Errorf("NewProjector: dispatch must be non-nil")
 	}
 
+	base := storeLogReader[Tx]{store: store, dispatch: dispatch}
+	var reader EventLogReader[AggregateEvent] = base
+	// Reading through the projector's transaction keeps Update to one pooled connection when the store and backend share a pool; see TxEventLogReader.
+	if loader, ok := store.(TxGlobalEventLoader[Tx]); ok && loader.SharesTransactionsWith(backend) {
+		reader = txStoreLogReader[Tx]{storeLogReader: base, loader: loader}
+	}
+
 	return NewStreamProjector(
 		name,
-		EventLogReader[AggregateEvent](storeLogReader[Tx]{
-			store:    store,
-			dispatch: dispatch,
-		}),
+		reader,
 		Router[Tx, AggregateEvent](dispatch),
 		backend,
 		updateBatchSize,
@@ -181,6 +187,7 @@ func NewStreamProjector[Tx ModificationTx, E Counted](
 		return nil, fmt.Errorf("initial counter %d is below BeforeFirstCounter (%d)", config.initialCounterValue, BeforeFirstCounter)
 	}
 
+	txReader, _ := reader.(TxEventLogReader[Tx, E])
 	head, _ := reader.(HeadReader)
 	if config.initialCounterMode == InitialCounterForward && head == nil {
 		return nil, ErrHeadReaderRequired
@@ -189,6 +196,7 @@ func NewStreamProjector[Tx ModificationTx, E Counted](
 	return &StreamProjector[Tx, E]{
 		name:                name,
 		reader:              reader,
+		txReader:            txReader,
 		head:                head,
 		router:              router,
 		backend:             backend,
@@ -276,8 +284,14 @@ func (p *StreamProjector[Tx, E]) update(ctx context.Context) (ProjectorUpdateRes
 }
 
 func (p *StreamProjector[Tx, E]) advance(ctx context.Context, tx Tx, snapshot ProjectorStateSnapshot) (ProjectorUpdateResult, error) {
-	// Get all events since lock snapshot global counter.
-	events, err := p.reader.LoadEvents(ctx, snapshot.GlobalCounter, p.updateBatchSize)
+	// Get all events since lock snapshot global counter, through the held transaction when the reader can, so Update never needs a second connection.
+	var events []E
+	var err error
+	if p.txReader != nil {
+		events, err = p.txReader.LoadEventsTx(ctx, tx, snapshot.GlobalCounter, p.updateBatchSize)
+	} else {
+		events, err = p.reader.LoadEvents(ctx, snapshot.GlobalCounter, p.updateBatchSize)
+	}
 	if err != nil {
 		return ProjectorUpdateResult{}, fmt.Errorf("load events: %w", err)
 	}
