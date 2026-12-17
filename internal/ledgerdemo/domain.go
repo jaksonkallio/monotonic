@@ -72,7 +72,7 @@ func (a *Account) ShouldAccept(event monotonic.Event) error {
 }
 
 // LoadAccount hydrates an Account aggregate from the store.
-func LoadAccount(ctx context.Context, store monotonic.Store, id string) (*Account, error) {
+func LoadAccount(ctx context.Context, store monotonic.AggregateStore, id string) (*Account, error) {
 	return monotonic.Hydrate(ctx, store, AggregateAccount, id, func(base *monotonic.AggregateBase) *Account {
 		return &Account{AggregateBase: base}
 	})
@@ -88,7 +88,7 @@ func (t *Transfer) Apply(event monotonic.AcceptedEvent) {}
 func (t *Transfer) ShouldAccept(event monotonic.Event) error { return nil }
 
 // LoadTransfer hydrates a Transfer aggregate from the store.
-func LoadTransfer(ctx context.Context, store monotonic.Store, id string) (*Transfer, error) {
+func LoadTransfer(ctx context.Context, store monotonic.AggregateStore, id string) (*Transfer, error) {
 	return monotonic.Hydrate(ctx, store, AggregateTransfer, id, func(base *monotonic.AggregateBase) *Transfer {
 		return &Transfer{AggregateBase: base}
 	})

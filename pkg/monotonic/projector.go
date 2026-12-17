@@ -119,12 +119,12 @@ type StreamProjector[Tx ModificationTx, E Counted] struct {
 	metrics projectorMetrics
 }
 
-// NewProjector builds a projector over a Monotonic aggregate Store.
+// NewProjector builds a projector over a Monotonic store's GlobalLog, which any Store satisfies.
 // It reads only the events dispatch has handlers registered for.
 // Convenience wrapper around the more general `NewStreamProjector` function for Monotonic aggregate Stores.
 func NewProjector[Tx ModificationTx](
 	name string,
-	store Store,
+	store GlobalLog,
 	dispatch *Dispatch[Tx],
 	backend ProjectorBackend[Tx],
 	updateBatchSize int,

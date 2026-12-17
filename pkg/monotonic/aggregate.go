@@ -183,7 +183,7 @@ func (b *AggregateBase) copyState(ctx context.Context) (*AggregateBase, error) {
 
 // Hydrate loads an aggregate from the store by replaying all events.
 // The init function should create a new aggregate instance with the base embedded.
-func Hydrate[T Logic](ctx context.Context, store Store, aggType, id string, init func(*AggregateBase) T) (T, error) {
+func Hydrate[T Logic](ctx context.Context, store AggregateStore, aggType, id string, init func(*AggregateBase) T) (T, error) {
 	events, err := store.LoadAggregateEvents(ctx, aggType, id, 0)
 	if err != nil {
 		var zero T
