@@ -80,7 +80,7 @@ func TestInMemoryProjection_ProjectsThroughProjector(t *testing.T) {
 }
 
 // runTx drives one modification transaction by hand, the way Projector.Update does, so the tests
-// below can exercise the backend without going through a Projector.
+// below can exercise the projection store without going through a Projector.
 func runTx(
 	t *testing.T,
 	proj *monotonic.InMemoryProjection[summaryRow],
@@ -138,7 +138,7 @@ func TestInMemoryProjection_RollsBackOnHandlerError(t *testing.T) {
 	if _, ok := proj.Get("mallory"); ok {
 		t.Error("mallory row should not have been committed")
 	}
-	if got := proj.State("p").GlobalCounter; got != 1 {
+	if got := proj.State("p").Cursor; got != 1 {
 		t.Errorf("counter = %d, want 1 (not advanced)", got)
 	}
 }
@@ -242,7 +242,7 @@ func TestInMemoryProjection_TruncateClearsRowsAndCounter(t *testing.T) {
 	if got := len(proj.All()); got != 0 {
 		t.Errorf("All() len = %d, want 0 after truncate", got)
 	}
-	if state := proj.State("balances"); state.GlobalCounter != monotonic.BeforeFirstCounter || state.TruncateRequested {
+	if state := proj.State("balances"); state.Cursor != monotonic.BeforeFirstCounter || state.TruncateRequested {
 		t.Errorf("state = %+v after truncate, want BeforeFirstCounter and no pending request", state)
 	}
 
@@ -416,13 +416,13 @@ func TestInMemoryProjection_CommitWithoutWritesKeepsRows(t *testing.T) {
 	if row, ok := proj.Get("alice"); !ok || row.Balance != 10 {
 		t.Errorf("alice = %+v ok=%v after a write-free commit, want balance 10", row, ok)
 	}
-	if got := proj.State("p").GlobalCounter; got != 2 {
+	if got := proj.State("p").Cursor; got != 2 {
 		t.Errorf("counter = %d, want 2; the write-free batch still has to advance state", got)
 	}
 }
 
 // TestInMemoryProjection_IdlePollCostIsIndependentOfSize pins the reason buffering is deferred.
-// Projector.Drive opens a transaction on every poll just to read the resume counter, so cloning at
+// Projector.Drive opens a transaction on every poll just to read the cursor, so cloning at
 // lock time would charge every idle tick O(projected rows) forever. Comparing two sizes rather than
 // asserting an absolute count keeps this robust to allocation overhead from -race and the like.
 func TestInMemoryProjection_IdlePollCostIsIndependentOfSize(t *testing.T) {

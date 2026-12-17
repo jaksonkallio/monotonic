@@ -27,9 +27,9 @@ func newCappedPool(tb testing.TB, maxConns int32) *pgxpool.Pool {
 	return pool
 }
 
-// runConcurrentProjectors starts projectors at once against store and backend, each calling Update repeatedly, and fails the test if any Update errors or stalls.
+// runConcurrentProjectors starts projectors at once against store and projection store, each calling Update repeatedly, and fails the test if any Update errors or stalls.
 // It returns how many events each projector applied in total.
-func runConcurrentProjectors(t *testing.T, store monotonic.Store, backend *pgstore.ProjectorBackend, projectors, updatesEach int) []int64 {
+func runConcurrentProjectors(t *testing.T, store monotonic.Store, projectionStore *pgstore.ProjectionStore, projectors, updatesEach int) []int64 {
 	t.Helper()
 	ctx := context.Background()
 	applied := make([]int64, projectors)
@@ -42,7 +42,7 @@ func runConcurrentProjectors(t *testing.T, store monotonic.Store, backend *pgsto
 			return nil
 		})
 		// A batch size of 1 keeps every projector coming back for more, so their Updates overlap.
-		p, err := monotonic.NewProjector(fmt.Sprintf("pool-%d", i), store, dispatch, backend, 1)
+		p, err := monotonic.NewProjector(fmt.Sprintf("pool-%d", i), store, dispatch, projectionStore, 1)
 		if err != nil {
 			t.Fatalf("NewProjector: %v", err)
 		}
@@ -74,14 +74,14 @@ func TestProjector_SharedPoolDoesNotDeadlock(t *testing.T) {
 	resetProjectorState(t)
 	pool := newCappedPool(t, 2)
 	store := pgstore.New(pool)
-	backend := pgstore.NewProjectorBackend(pool)
+	projectionStore := pgstore.NewProjectionStore(pool)
 
 	const events = 10
 	for c := int64(1); c <= events; c++ {
 		appendTestEvent(t, store, "a", c, "did")
 	}
 
-	for i, n := range runConcurrentProjectors(t, store, backend, 8, events) {
+	for i, n := range runConcurrentProjectors(t, store, projectionStore, 8, events) {
 		if n != events {
 			t.Errorf("projector %d applied %d events, want %d", i, n, events)
 		}

@@ -32,7 +32,7 @@ type AggregateStore interface {
 	AppendNext(ctx context.Context, events ...PendingEvent) ([]AggregateEvent, error)
 }
 
-// GlobalLog is the read side of a Store: every aggregate's events in one stream, ordered by global counter.
+// GlobalLog is the read side of a Store: every aggregate's events in one log, ordered by global counter.
 // NewProjector depends on it, since a projector only ever reads.
 type GlobalLog interface {
 	// LoadGlobalEvents returns events matching any of the EventFilters with global counter > afterGlobalCounter, ordered by global counter; an empty filter list returns no events. Limit caps the number of returned events; 0 means no limit.

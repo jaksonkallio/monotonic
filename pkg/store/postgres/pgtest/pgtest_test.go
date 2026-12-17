@@ -9,7 +9,7 @@ import (
 )
 
 // TestHarnessSmoke verifies that the harness returns components wired against a working
-// Postgres, that the event store accepts an append, and that the projector backend has
+// Postgres, that the event store accepts an append, and that the projector projection store has
 // projector_state already migrated.
 func TestHarnessSmoke(t *testing.T) {
 	c := pgtest.Harness(t)
@@ -36,13 +36,13 @@ func TestHarnessSmoke(t *testing.T) {
 
 	// Locking a projector that has never run proves projector_state exists and is queryable, and
 	// must report the zero state. The transaction is abandoned so the smoke test leaves no row behind.
-	tx, state, err := c.Backend.LockStateForModification(ctx, "never-ran", 0)
+	tx, state, err := c.ProjectionStore.LockStateForModification(ctx, "never-ran", 0)
 	if err != nil {
 		t.Fatalf("LockStateForModification: %v", err)
 	}
 	defer tx.Rollback(ctx)
 
-	if state.GlobalCounter != 0 || state.TruncateRequested {
+	if state.Cursor != 0 || state.TruncateRequested {
 		t.Errorf("fresh projector state must be zero, got %+v", state)
 	}
 }
@@ -52,7 +52,7 @@ func TestHarnessSmoke(t *testing.T) {
 func TestHarnessReuse(t *testing.T) {
 	a := pgtest.Harness(t)
 	b := pgtest.Harness(t)
-	if a.Pool != b.Pool || a.Store != b.Store || a.Backend != b.Backend {
+	if a.Pool != b.Pool || a.Store != b.Store || a.ProjectionStore != b.ProjectionStore {
 		t.Errorf("expected Harness to return identical components across calls")
 	}
 }

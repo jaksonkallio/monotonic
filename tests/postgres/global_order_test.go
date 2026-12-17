@@ -119,7 +119,7 @@ func TestGlobalCounterMatchesCommitOrder(t *testing.T) {
 }
 
 func TestProjectorLosesNoEventsUnderConcurrentAppends(t *testing.T) {
-	backend := resetProjectorState(t)
+	projectionStore := resetProjectorState(t)
 	resetProjectionTable(t, "global_order_projection")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -142,7 +142,7 @@ func TestProjectorLosesNoEventsUnderConcurrentAppends(t *testing.T) {
 			return err
 		})
 
-	projector, err := monotonic.NewProjector("global_order", sharedStore, dispatch, backend, 0)
+	projector, err := monotonic.NewProjector("global_order", sharedStore, dispatch, projectionStore, 0)
 	if err != nil {
 		t.Fatalf("new projector: %v", err)
 	}
@@ -200,7 +200,7 @@ func TestProjectorLosesNoEventsUnderConcurrentAppends(t *testing.T) {
 }
 
 func TestProjectorToleratesSequenceGap(t *testing.T) {
-	backend := resetProjectorState(t)
+	projectionStore := resetProjectorState(t)
 	resetProjectionTable(t, "gap_projection")
 	ctx := context.Background()
 
@@ -248,7 +248,7 @@ func TestProjectorToleratesSequenceGap(t *testing.T) {
 			return err
 		})
 
-	projector, err := monotonic.NewProjector("gap", sharedStore, dispatch, backend, 0)
+	projector, err := monotonic.NewProjector("gap", sharedStore, dispatch, projectionStore, 0)
 	if err != nil {
 		t.Fatalf("new projector: %v", err)
 	}

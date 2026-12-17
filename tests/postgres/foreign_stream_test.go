@@ -81,11 +81,11 @@ func insertGameEvent(tb testing.TB, e gameEvent) {
 	}
 }
 
-// TestStreamProjector_ForeignPostgresTable projects a plain Postgres table that Monotonic never wrote,
-// using the Postgres ProjectorBackend so the projection and the resume counter commit together.
-func TestStreamProjector_ForeignPostgresTable(t *testing.T) {
+// TestLogProjector_ForeignPostgresTable projects a plain Postgres table that Monotonic never wrote,
+// using the Postgres ProjectionStore so the projection and the cursor commit together.
+func TestLogProjector_ForeignPostgresTable(t *testing.T) {
 	ctx := context.Background()
-	backend := resetProjectorState(t)
+	projectionStore := resetProjectorState(t)
 	resetGameEvents(t)
 	resetProjectionTable(t, "player_scores")
 
@@ -103,9 +103,9 @@ func TestStreamProjector_ForeignPostgresTable(t *testing.T) {
 		return err
 	})
 
-	projector, err := monotonic.NewStreamProjector("player-scores", gameEventLogReader{sharedPool}, router, backend, 2)
+	projector, err := monotonic.NewLogProjector("player-scores", gameEventLogReader{sharedPool}, router, projectionStore, 2)
 	if err != nil {
-		t.Fatalf("NewStreamProjector: %v", err)
+		t.Fatalf("NewLogProjector: %v", err)
 	}
 
 	insertGameEvent(t, gameEvent{OccurredAtMillis: 1_700_000_000_100, Player: "ana", Kind: "scored", Points: 3})
@@ -119,8 +119,8 @@ func TestStreamProjector_ForeignPostgresTable(t *testing.T) {
 	if got := projectedTotal(t, "player_scores"); got != 10 {
 		t.Errorf("projected total = %d, want 10", got)
 	}
-	if got := readProjectorState(t, "player-scores").GlobalCounter; got != 1_700_000_000_900 {
-		t.Errorf("resume counter = %d, want 1700000000900", got)
+	if got := readProjectorState(t, "player-scores").Cursor; got != 1_700_000_000_900 {
+		t.Errorf("cursor = %d, want 1700000000900", got)
 	}
 
 	// The projection is rebuildable: a truncate clears it and replays the whole table.
@@ -135,10 +135,10 @@ func TestStreamProjector_ForeignPostgresTable(t *testing.T) {
 	}
 }
 
-// TestStreamProjector_ForeignPostgresTableForward covers WithInitialCounterForward over a reader that implements HeadReader.
-func TestStreamProjector_ForeignPostgresTableForward(t *testing.T) {
+// TestLogProjector_ForeignPostgresTableForward covers WithInitialCounterForward over a reader that implements HeadReader.
+func TestLogProjector_ForeignPostgresTableForward(t *testing.T) {
 	ctx := context.Background()
-	backend := resetProjectorState(t)
+	projectionStore := resetProjectorState(t)
 	resetGameEvents(t)
 	resetProjectionTable(t, "player_scores")
 
@@ -152,11 +152,11 @@ func TestStreamProjector_ForeignPostgresTableForward(t *testing.T) {
 
 	insertGameEvent(t, gameEvent{OccurredAtMillis: 100, Player: "ana", Kind: "scored", Points: 50})
 
-	projector, err := monotonic.NewStreamProjector("player-scores", gameEventLogReader{sharedPool}, router, backend, 0,
+	projector, err := monotonic.NewLogProjector("player-scores", gameEventLogReader{sharedPool}, router, projectionStore, 0,
 		monotonic.WithInitialCounterForward(),
 	)
 	if err != nil {
-		t.Fatalf("NewStreamProjector: %v", err)
+		t.Fatalf("NewLogProjector: %v", err)
 	}
 	if err := projector.Drain(ctx); err != nil {
 		t.Fatalf("Drain: %v", err)
@@ -171,11 +171,11 @@ func TestStreamProjector_ForeignPostgresTableForward(t *testing.T) {
 	}
 }
 
-// TestStreamProjector_ForeignPostgresTableZeroBased covers a table whose first counter is 0.
-// The Postgres backend must store BeforeFirstCounter for a projector that has applied nothing, and then the table's own counters.
-func TestStreamProjector_ForeignPostgresTableZeroBased(t *testing.T) {
+// TestLogProjector_ForeignPostgresTableZeroBased covers a table whose first counter is 0.
+// The Postgres projection store must store BeforeFirstCounter for a projector that has applied nothing, and then the table's own counters.
+func TestLogProjector_ForeignPostgresTableZeroBased(t *testing.T) {
 	ctx := context.Background()
-	backend := resetProjectorState(t)
+	projectionStore := resetProjectorState(t)
 	resetGameEvents(t)
 	resetProjectionTable(t, "player_scores")
 
@@ -190,17 +190,17 @@ func TestStreamProjector_ForeignPostgresTableZeroBased(t *testing.T) {
 		return err
 	})
 
-	projector, err := monotonic.NewStreamProjector("player-scores", gameEventLogReader{sharedPool}, router, backend, 0)
+	projector, err := monotonic.NewLogProjector("player-scores", gameEventLogReader{sharedPool}, router, projectionStore, 0)
 	if err != nil {
-		t.Fatalf("NewStreamProjector: %v", err)
+		t.Fatalf("NewLogProjector: %v", err)
 	}
 
 	// An update against an empty table creates the state row without applying anything.
 	if err := projector.Drain(ctx); err != nil {
 		t.Fatalf("Drain on empty table: %v", err)
 	}
-	if got := readProjectorState(t, "player-scores").GlobalCounter; got != monotonic.BeforeFirstCounter {
-		t.Errorf("resume counter on empty table = %d, want BeforeFirstCounter", got)
+	if got := readProjectorState(t, "player-scores").Cursor; got != monotonic.BeforeFirstCounter {
+		t.Errorf("cursor on empty table = %d, want BeforeFirstCounter", got)
 	}
 
 	insertGameEvent(t, gameEvent{OccurredAtMillis: 0, Player: "ana", Kind: "scored", Points: 3})
@@ -211,15 +211,15 @@ func TestStreamProjector_ForeignPostgresTableZeroBased(t *testing.T) {
 	if got := projectedTotal(t, "player_scores"); got != 7 {
 		t.Errorf("projected total = %d, want 7 (the event at counter 0 must not be skipped)", got)
 	}
-	if got := readProjectorState(t, "player-scores").GlobalCounter; got != 1 {
-		t.Errorf("resume counter = %d, want 1", got)
+	if got := readProjectorState(t, "player-scores").Cursor; got != 1 {
+		t.Errorf("cursor = %d, want 1", got)
 	}
 
 	// A truncate enqueued for a projector that has never run must not start it past counter 0 either.
-	if err := backend.EnqueueTruncate(ctx, "never-ran"); err != nil {
+	if err := projectionStore.EnqueueTruncate(ctx, "never-ran"); err != nil {
 		t.Fatalf("EnqueueTruncate: %v", err)
 	}
-	if got := readProjectorState(t, "never-ran").GlobalCounter; got != monotonic.BeforeFirstCounter {
+	if got := readProjectorState(t, "never-ran").Cursor; got != monotonic.BeforeFirstCounter {
 		t.Errorf("never-run projector counter after EnqueueTruncate = %d, want BeforeFirstCounter", got)
 	}
 }

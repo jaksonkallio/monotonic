@@ -7,15 +7,15 @@ import (
 	"sync"
 )
 
-// InMemoryProjection is an in-memory ProjectorBackend that stores projected rows of type T keyed by string, useful for tests and development.
+// InMemoryProjection is an in-memory ProjectionStore that stores projected rows of type T keyed by string, useful for tests and development.
 //
 // T must be a type whose copy is independent of the original, meaning a struct of scalars, strings, or other values that own their memory.
 // Buffering works by cloning the row map, and a map clone copies values shallowly, so if T contains a pointer, slice, or map then the buffered copy and the committed row share that memory.
-// A handler that reaches through such a field and mutates it in place edits committed state directly, and that edit survives even when the handler returns an error, which breaks the all-or-nothing guarantee ProjectorBackend documents.
+// A handler that reaches through such a field and mutates it in place edits committed state directly, and that edit survives even when the handler returns an error, which breaks the all-or-nothing guarantee ProjectionStore documents.
 // The rule that keeps this safe regardless of T is to treat anything InMemoryProjectionTx.Get returns as read-only: derive a new value from it and hand that to Set, rather than mutating what you were given.
 // Enforcing this in the type system would mean requiring every T to supply a deep-copy method, which is a lot of ceremony to impose on the common case of a flat struct, so it is a documented contract instead.
 type InMemoryProjection[T any] struct {
-	// txMu is the in-memory stand-in for the Postgres backend's projector_state row lock. It is
+	// txMu is the in-memory stand-in for the Postgres projection store's projector_state row lock. It is
 	// taken by LockStateForModification and released only when that transaction commits or rolls
 	// back, so a whole Update is serialized against any other Update on this projection.
 	//
@@ -34,7 +34,7 @@ type InMemoryProjection[T any] struct {
 	state map[string]ProjectorStateSnapshot
 }
 
-var _ ProjectorBackend[*InMemoryProjectionTx[struct{}]] = (*InMemoryProjection[struct{}])(nil)
+var _ ProjectionStore[*InMemoryProjectionTx[struct{}]] = (*InMemoryProjection[struct{}])(nil)
 
 // NewInMemoryProjection creates an empty InMemoryProjection.
 func NewInMemoryProjection[T any]() *InMemoryProjection[T] {
@@ -44,14 +44,14 @@ func NewInMemoryProjection[T any]() *InMemoryProjection[T] {
 	}
 }
 
-// InMemoryProjectionTx is the ModificationTx handlers receive; edits buffer here and commit only if the whole batch succeeds.
+// InMemoryProjectionTx is the ProjectionTx handlers receive; edits buffer here and commit only if the whole batch succeeds.
 //
 // Buffering is copy-on-write: the transaction starts out reading the committed rows directly and only clones them when a handler first writes.
-// A read-only transaction therefore costs nothing, which matters because an idle projector opens one on every poll just to read its resume counter, and cloning there would burn O(rows) on every tick forever.
+// A read-only transaction therefore costs nothing, which matters because an idle projector opens one on every poll just to read its cursor, and cloning there would burn O(rows) on every tick forever.
 //
 // Reading the committed map without a lock is safe because a map that has been published as InMemoryProjection.rows is never mutated again: a commit swaps in a whole new map rather than editing the old one, and only the transaction holding txMu can commit.
 type InMemoryProjectionTx[T any] struct {
-	// projection is the projection this transaction will commit into, used to reject a tx handed to the wrong backend.
+	// projection is the projection this transaction will commit into, used to reject a tx handed to the wrong projection store.
 	projection *InMemoryProjection[T]
 	// base is the committed rows as of the moment the lock was taken, read-only for the life of the transaction.
 	base map[string]T
@@ -116,16 +116,16 @@ func (tx *InMemoryProjectionTx[T]) Rollback(context.Context) error {
 // LockStateForModification takes the projection's modification lock and returns a transaction
 // buffering a clone of the committed rows, along with projectorName's state as of that moment.
 // The lock is held until the returned transaction commits or rolls back.
-func (p *InMemoryProjection[T]) LockStateForModification(_ context.Context, projectorName string, initialGlobalCounter int64) (*InMemoryProjectionTx[T], ProjectorStateSnapshot, error) {
+func (p *InMemoryProjection[T]) LockStateForModification(_ context.Context, projectorName string, initialCursor int64) (*InMemoryProjectionTx[T], ProjectorStateSnapshot, error) {
 	p.txMu.Lock()
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	// A projector that has never run has no state yet, and creating it is the one moment initialGlobalCounter applies.
+	// A projector that has never run has no state yet, and creating it is the one moment initialCursor applies.
 	// Presence is tested rather than the counter being zero, since a projector legitimately sits at zero before its first event.
 	if _, ok := p.state[projectorName]; !ok {
-		p.state[projectorName] = ProjectorStateSnapshot{GlobalCounter: initialGlobalCounter}
+		p.state[projectorName] = ProjectorStateSnapshot{Cursor: initialCursor}
 	}
 
 	// Only the map reference is captured here. Cloning is deferred until a handler actually writes, so an idle poll costs nothing.
@@ -133,21 +133,21 @@ func (p *InMemoryProjection[T]) LockStateForModification(_ context.Context, proj
 }
 
 // CommitAdvancedStateFromModification commits the buffered rows and advances projectorName's
-// resume counter, then releases the modification lock.
-func (p *InMemoryProjection[T]) CommitAdvancedStateFromModification(_ context.Context, tx *InMemoryProjectionTx[T], projectorName string, advancedToGlobalCounter int64) error {
+// cursor, then releases the modification lock.
+func (p *InMemoryProjection[T]) CommitAdvancedStateFromModification(_ context.Context, tx *InMemoryProjectionTx[T], projectorName string, advancedToCursor int64) error {
 	// TruncateRequested is deliberately carried through rather than cleared: a request that
 	// arrived while this batch was applying must still be serviced by the next Update.
 	return p.commit(tx, projectorName, func(state ProjectorStateSnapshot) ProjectorStateSnapshot {
-		state.GlobalCounter = advancedToGlobalCounter
+		state.Cursor = advancedToCursor
 		return state
 	})
 }
 
 // CommitTruncatedStateFromModification commits the truncated rows, rewinds projectorName to the
-// start of the stream and clears its truncate request, then releases the modification lock.
-func (p *InMemoryProjection[T]) CommitTruncatedStateFromModification(_ context.Context, tx *InMemoryProjectionTx[T], projectorName string, resetToGlobalCounter int64) error {
+// start of the log and clears its truncate request, then releases the modification lock.
+func (p *InMemoryProjection[T]) CommitTruncatedStateFromModification(_ context.Context, tx *InMemoryProjectionTx[T], projectorName string, resetToCursor int64) error {
 	return p.commit(tx, projectorName, func(ProjectorStateSnapshot) ProjectorStateSnapshot {
-		return ProjectorStateSnapshot{GlobalCounter: resetToGlobalCounter}
+		return ProjectorStateSnapshot{Cursor: resetToCursor}
 	})
 }
 
@@ -174,7 +174,7 @@ func (p *InMemoryProjection[T]) commit(tx *InMemoryProjectionTx[T], projectorNam
 	return nil
 }
 
-// EnqueueTruncate asks projectorName to rebuild from the start of the event stream on its next Update.
+// EnqueueTruncate asks projectorName to rebuild from the start of the log on its next Update.
 func (p *InMemoryProjection[T]) EnqueueTruncate(_ context.Context, projectorName string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -182,7 +182,7 @@ func (p *InMemoryProjection[T]) EnqueueTruncate(_ context.Context, projectorName
 	state, ok := p.state[projectorName]
 	if !ok {
 		// A projector that has never run has applied nothing.
-		state.GlobalCounter = BeforeFirstCounter
+		state.Cursor = BeforeFirstCounter
 	}
 	state.TruncateRequested = true
 	p.state[projectorName] = state
@@ -196,7 +196,7 @@ func (p *InMemoryProjection[T]) State(projectorName string) ProjectorStateSnapsh
 	if state, ok := p.state[projectorName]; ok {
 		return state
 	}
-	return ProjectorStateSnapshot{GlobalCounter: BeforeFirstCounter}
+	return ProjectorStateSnapshot{Cursor: BeforeFirstCounter}
 }
 
 // Get returns the committed row for key and whether it exists.

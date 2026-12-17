@@ -105,7 +105,7 @@ func TestProjectorMetrics_NewProjectorSeedsSeriesAtZero(t *testing.T) {
 	// as no series at all.
 	const name = "metrics-seeded"
 	freshMetrics(t, name)
-	if _, err := monotonic.NewProjector(name, monotonic.NewInMemoryStore(), noopDispatch(), newFakeBackend(), 0); err != nil {
+	if _, err := monotonic.NewProjector(name, monotonic.NewInMemoryStore(), noopDispatch(), newFakeProjectionStore(), 0); err != nil {
 		t.Fatalf("NewProjector: %v", err)
 	}
 
@@ -124,7 +124,7 @@ func TestProjectorMetrics_SuccessfulUpdateRecordsEventsAndFreshness(t *testing.T
 	emitEvent(ctx, t, store, 2)
 	emitEvent(ctx, t, store, 3)
 
-	p, err := monotonic.NewProjector(name, store, noopDispatch(), newFakeBackend(), 0)
+	p, err := monotonic.NewProjector(name, store, noopDispatch(), newFakeProjectionStore(), 0)
 	if err != nil {
 		t.Fatalf("NewProjector: %v", err)
 	}
@@ -155,7 +155,7 @@ func TestProjectorMetrics_IdleUpdateIsStillFresh(t *testing.T) {
 	freshMetrics(t, name)
 	ctx := context.Background()
 
-	p, err := monotonic.NewProjector(name, monotonic.NewInMemoryStore(), noopDispatch(), newFakeBackend(), 0)
+	p, err := monotonic.NewProjector(name, monotonic.NewInMemoryStore(), noopDispatch(), newFakeProjectionStore(), 0)
 	if err != nil {
 		t.Fatalf("NewProjector: %v", err)
 	}
@@ -186,7 +186,7 @@ func TestProjectorMetrics_FailedUpdateRecordsOnlyTheFailure(t *testing.T) {
 	emitEvent(ctx, t, store, 1)
 	emitEvent(ctx, t, store, 2)
 
-	p, err := monotonic.NewProjector(name, store, failingDispatch(errors.New("apply boom")), newFakeBackend(), 0)
+	p, err := monotonic.NewProjector(name, store, failingDispatch(errors.New("apply boom")), newFakeProjectionStore(), 0)
 	if err != nil {
 		t.Fatalf("NewProjector: %v", err)
 	}
@@ -214,7 +214,7 @@ func TestProjectorMetrics_RetriedBatchIsCountedOnce(t *testing.T) {
 	emitEvent(ctx, t, store, 2)
 
 	cr := &counterRef{}
-	p, err := monotonic.NewProjector(name, store, failOnNthDispatch(cr, 2, errors.New("apply boom")), newFakeBackend(), 0)
+	p, err := monotonic.NewProjector(name, store, failOnNthDispatch(cr, 2, errors.New("apply boom")), newFakeProjectionStore(), 0)
 	if err != nil {
 		t.Fatalf("NewProjector: %v", err)
 	}
@@ -250,7 +250,7 @@ func TestProjectorMetrics_TruncateCountsAsASuccessfulUpdate(t *testing.T) {
 			return nil
 		})
 
-	p, err := monotonic.NewProjector(name, monotonic.NewInMemoryStore(), dispatch, newFakeBackend(), 0)
+	p, err := monotonic.NewProjector(name, monotonic.NewInMemoryStore(), dispatch, newFakeProjectionStore(), 0)
 	if err != nil {
 		t.Fatalf("NewProjector: %v", err)
 	}
@@ -278,18 +278,18 @@ func TestProjectorMetrics_SeriesAreKeyedPerProjector(t *testing.T) {
 	ctx := context.Background()
 	store := monotonic.NewInMemoryStore()
 	emitEvent(ctx, t, store, 1)
-	backend := newFakeBackend()
+	projectionStore := newFakeProjectionStore()
 
-	busy, err := monotonic.NewProjector("metrics-keyed-busy", store, noopDispatch(), backend, 0)
+	busy, err := monotonic.NewProjector("metrics-keyed-busy", store, noopDispatch(), projectionStore, 0)
 	if err != nil {
 		t.Fatalf("NewProjector: %v", err)
 	}
-	idle, err := monotonic.NewProjector("metrics-keyed-idle", store, noopDispatch(), backend, 0)
+	idle, err := monotonic.NewProjector("metrics-keyed-idle", store, noopDispatch(), projectionStore, 0)
 	if err != nil {
 		t.Fatalf("NewProjector: %v", err)
 	}
 	// Seeded past the only event so this one has nothing to do.
-	backend.seed("metrics-keyed-idle", math.MaxInt64)
+	projectionStore.seed("metrics-keyed-idle", math.MaxInt64)
 
 	if _, err := busy.Update(ctx); err != nil {
 		t.Fatalf("busy Update: %v", err)

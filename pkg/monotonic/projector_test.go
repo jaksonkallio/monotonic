@@ -13,11 +13,11 @@ import (
 	"github.com/jaksonkallio/monotonic/pkg/monotonic"
 )
 
-// testTx is the trivial ModificationTx the unit tests parameterize over. Handlers don't need any
-// real per-event environment, so it only carries the bookkeeping the backend needs to verify that
+// testTx is the trivial ProjectionTx the unit tests parameterize over. Handlers don't need any
+// real per-event environment, so it only carries the bookkeeping the projection store needs to verify that
 // the projector ends every transaction exactly once.
 type testTx struct {
-	backend *fakeBackend
+	projectionStore *fakeProjectionStore
 	// name is the projector whose state this transaction holds the lock on.
 	name     string
 	finished bool
@@ -30,19 +30,19 @@ func (tx *testTx) Rollback(context.Context) error {
 		return nil
 	}
 	tx.finished = true
-	tx.backend.unlock(tx.name)
+	tx.projectionStore.unlock(tx.name)
 	return nil
 }
 
-// fakeBackend is an in-memory monotonic.ProjectorBackend[*testTx] used by projector unit tests.
+// fakeProjectionStore is an in-memory monotonic.ProjectionStore[*testTx] used by projector unit tests.
 // It records per-projector state and exposes hooks for failure injection.
-type fakeBackend struct {
+type fakeProjectionStore struct {
 	mu    sync.Mutex
 	state map[string]monotonic.ProjectorStateSnapshot
 	// locked tracks which projectors currently have an open transaction, so the tests can assert a
 	// projector never leaks or double-ends one. It is keyed by projector name because that is how
-	// the Postgres backend locks: a row per projector, so differently named projectors never
-	// contend and can be drained concurrently against one backend.
+	// the Postgres projection store locks: a row per projector, so differently named projectors never
+	// contend and can be drained concurrently against one projection store.
 	locked map[string]bool
 
 	lockErr   error // if non-nil, LockStateForModification fails with it
@@ -53,20 +53,20 @@ type fakeBackend struct {
 	createdWith []int64
 }
 
-func newFakeBackend() *fakeBackend {
-	return &fakeBackend{
+func newFakeProjectionStore() *fakeProjectionStore {
+	return &fakeProjectionStore{
 		state:  make(map[string]monotonic.ProjectorStateSnapshot),
 		locked: make(map[string]bool),
 	}
 }
 
-func (b *fakeBackend) unlock(projectorName string) {
+func (b *fakeProjectionStore) unlock(projectorName string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	delete(b.locked, projectorName)
 }
 
-func (b *fakeBackend) LockStateForModification(_ context.Context, projectorName string, initialGlobalCounter int64) (*testTx, monotonic.ProjectorStateSnapshot, error) {
+func (b *fakeProjectionStore) LockStateForModification(_ context.Context, projectorName string, initialCursor int64) (*testTx, monotonic.ProjectorStateSnapshot, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -74,39 +74,39 @@ func (b *fakeBackend) LockStateForModification(_ context.Context, projectorName 
 		return nil, monotonic.ProjectorStateSnapshot{}, b.lockErr
 	}
 
-	// Mirrors both real backends: the initial counter applies only when state is created.
+	// Mirrors both real projection stores: the initial counter applies only when state is created.
 	if _, ok := b.state[projectorName]; !ok {
-		b.state[projectorName] = monotonic.ProjectorStateSnapshot{GlobalCounter: initialGlobalCounter}
-		b.createdWith = append(b.createdWith, initialGlobalCounter)
+		b.state[projectorName] = monotonic.ProjectorStateSnapshot{Cursor: initialCursor}
+		b.createdWith = append(b.createdWith, initialCursor)
 	}
 	if b.locked[projectorName] {
-		return nil, monotonic.ProjectorStateSnapshot{}, fmt.Errorf("fakeBackend: state for %q already locked", projectorName)
+		return nil, monotonic.ProjectorStateSnapshot{}, fmt.Errorf("fakeProjectionStore: state for %q already locked", projectorName)
 	}
 	b.locked[projectorName] = true
 
-	return &testTx{backend: b, name: projectorName}, b.state[projectorName], nil
+	return &testTx{projectionStore: b, name: projectorName}, b.state[projectorName], nil
 }
 
-func (b *fakeBackend) CommitAdvancedStateFromModification(_ context.Context, tx *testTx, projectorName string, advancedToGlobalCounter int64) error {
+func (b *fakeProjectionStore) CommitAdvancedStateFromModification(_ context.Context, tx *testTx, projectorName string, advancedToCursor int64) error {
 	return b.commit(tx, projectorName, func(state monotonic.ProjectorStateSnapshot) monotonic.ProjectorStateSnapshot {
-		state.GlobalCounter = advancedToGlobalCounter
+		state.Cursor = advancedToCursor
 		return state
 	})
 }
 
-func (b *fakeBackend) CommitTruncatedStateFromModification(_ context.Context, tx *testTx, projectorName string, resetToGlobalCounter int64) error {
+func (b *fakeProjectionStore) CommitTruncatedStateFromModification(_ context.Context, tx *testTx, projectorName string, resetToCursor int64) error {
 	return b.commit(tx, projectorName, func(monotonic.ProjectorStateSnapshot) monotonic.ProjectorStateSnapshot {
-		return monotonic.ProjectorStateSnapshot{GlobalCounter: resetToGlobalCounter}
+		return monotonic.ProjectorStateSnapshot{Cursor: resetToCursor}
 	})
 }
 
-func (b *fakeBackend) commit(tx *testTx, projectorName string, update func(monotonic.ProjectorStateSnapshot) monotonic.ProjectorStateSnapshot) error {
+func (b *fakeProjectionStore) commit(tx *testTx, projectorName string, update func(monotonic.ProjectorStateSnapshot) monotonic.ProjectorStateSnapshot) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	b.commitCalls++
 	if tx.finished {
-		return errors.New("fakeBackend: transaction already finished")
+		return errors.New("fakeProjectionStore: transaction already finished")
 	}
 	if b.commitErr != nil {
 		// Leave the transaction open so the projector's deferred Rollback is what ends it.
@@ -119,7 +119,7 @@ func (b *fakeBackend) commit(tx *testTx, projectorName string, update func(monot
 	return nil
 }
 
-func (b *fakeBackend) EnqueueTruncate(_ context.Context, projectorName string) error {
+func (b *fakeProjectionStore) EnqueueTruncate(_ context.Context, projectorName string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -129,21 +129,21 @@ func (b *fakeBackend) EnqueueTruncate(_ context.Context, projectorName string) e
 	return nil
 }
 
-func (b *fakeBackend) stateOf(projectorName string) monotonic.ProjectorStateSnapshot {
+func (b *fakeProjectionStore) stateOf(projectorName string) monotonic.ProjectorStateSnapshot {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.state[projectorName]
 }
 
-func (b *fakeBackend) seed(projectorName string, counter int64) {
+func (b *fakeProjectionStore) seed(projectorName string, counter int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.state[projectorName] = monotonic.ProjectorStateSnapshot{GlobalCounter: counter}
+	b.state[projectorName] = monotonic.ProjectorStateSnapshot{Cursor: counter}
 }
 
 // isLocked reports whether any modification transaction is still open, so tests can assert the
 // projector released the lock on every path.
-func (b *fakeBackend) isLocked() bool {
+func (b *fakeProjectionStore) isLocked() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return len(b.locked) > 0
@@ -269,10 +269,10 @@ func TestDispatch_ApplyUnregisteredIsNoop(t *testing.T) {
 func TestProjector_UpdateReportsNoWorkWhenNoPendingEvents(t *testing.T) {
 	ctx := context.Background()
 	store := monotonic.NewInMemoryStore()
-	backend := newFakeBackend()
+	projectionStore := newFakeProjectionStore()
 	cr := &counterRef{}
 
-	p, err := monotonic.NewProjector("p1", store, countingDispatch(cr), backend, 0)
+	p, err := monotonic.NewProjector("p1", store, countingDispatch(cr), projectionStore, 0)
 	if err != nil {
 		t.Fatalf("NewProjector: %v", err)
 	}
@@ -295,19 +295,19 @@ func TestProjector_UpdateReportsNoWorkWhenNoPendingEvents(t *testing.T) {
 func TestProjector_UpdateDoesNotCommitWhenCaughtUp(t *testing.T) {
 	ctx := context.Background()
 	store := monotonic.NewInMemoryStore()
-	backend := newFakeBackend()
+	projectionStore := newFakeProjectionStore()
 
-	p, _ := monotonic.NewProjector("p1", store, countingDispatch(&counterRef{}), backend, 0)
+	p, _ := monotonic.NewProjector("p1", store, countingDispatch(&counterRef{}), projectionStore, 0)
 	for i := 0; i < 3; i++ {
 		if _, err := p.Update(ctx); err != nil {
 			t.Fatalf("Update: %v", err)
 		}
 	}
 
-	if backend.commitCalls != 0 {
-		t.Errorf("caught-up Updates committed %d times, want 0", backend.commitCalls)
+	if projectionStore.commitCalls != 0 {
+		t.Errorf("caught-up Updates committed %d times, want 0", projectionStore.commitCalls)
 	}
-	if backend.isLocked() {
+	if projectionStore.isLocked() {
 		t.Error("modification lock still held after a caught-up Update")
 	}
 }
@@ -319,9 +319,9 @@ func TestProjector_UpdateProcessesAllPendingEvents(t *testing.T) {
 	emitEvent(ctx, t, store, 2)
 	emitEvent(ctx, t, store, 3)
 
-	backend := newFakeBackend()
+	projectionStore := newFakeProjectionStore()
 	cr := &counterRef{}
-	p, err := monotonic.NewProjector("p1", store, countingDispatch(cr), backend, 0)
+	p, err := monotonic.NewProjector("p1", store, countingDispatch(cr), projectionStore, 0)
 	if err != nil {
 		t.Fatalf("NewProjector: %v", err)
 	}
@@ -337,8 +337,8 @@ func TestProjector_UpdateProcessesAllPendingEvents(t *testing.T) {
 		t.Errorf("handler called %d times, want 3", cr.n)
 	}
 	// The whole batch is one transaction, so three events cost exactly one commit.
-	if backend.commitCalls != 1 {
-		t.Errorf("commitCalls = %d, want 1 for a 3-event batch", backend.commitCalls)
+	if projectionStore.commitCalls != 1 {
+		t.Errorf("commitCalls = %d, want 1 for a 3-event batch", projectionStore.commitCalls)
 	}
 }
 
@@ -348,18 +348,18 @@ func TestProjector_StateAdvancesAfterUpdate(t *testing.T) {
 	emitEvent(ctx, t, store, 1)
 	emitEvent(ctx, t, store, 2)
 
-	backend := newFakeBackend()
-	p, _ := monotonic.NewProjector("p1", store, countingDispatch(&counterRef{}), backend, 0)
+	projectionStore := newFakeProjectionStore()
+	p, _ := monotonic.NewProjector("p1", store, countingDispatch(&counterRef{}), projectionStore, 0)
 
 	result, err := p.Update(ctx)
 	if err != nil {
 		t.Fatalf("Update: %v", err)
 	}
-	if result.AdvancedToGlobalCounter != 2 {
-		t.Errorf("AdvancedToGlobalCounter = %d, want 2", result.AdvancedToGlobalCounter)
+	if result.AdvancedToCursor != 2 {
+		t.Errorf("AdvancedToCursor = %d, want 2", result.AdvancedToCursor)
 	}
-	if got := backend.stateOf("p1").GlobalCounter; got != 2 {
-		t.Errorf("backend counter = %d, want 2", got)
+	if got := projectionStore.stateOf("p1").Cursor; got != 2 {
+		t.Errorf("projection store counter = %d, want 2", got)
 	}
 }
 
@@ -370,11 +370,11 @@ func TestProjector_ResumesFromBackendState(t *testing.T) {
 		emitEvent(ctx, t, store, i)
 	}
 
-	backend := newFakeBackend()
-	backend.seed("p1", 5)
+	projectionStore := newFakeProjectionStore()
+	projectionStore.seed("p1", 5)
 
 	cr := &counterRef{}
-	p, err := monotonic.NewProjector("p1", store, countingDispatch(cr), backend, 0)
+	p, err := monotonic.NewProjector("p1", store, countingDispatch(cr), projectionStore, 0)
 	if err != nil {
 		t.Fatalf("NewProjector: %v", err)
 	}
@@ -392,14 +392,14 @@ func TestProjector_ResumesFromBackendState(t *testing.T) {
 }
 
 // TestProjector_ResumeStateIsReadPerUpdate covers the counter no longer being cached on the
-// Projector: a second projector constructed over the same backend state picks up where the first
+// Projector: a second projector constructed over the same projection store state picks up where the first
 // left off without any construction-time read.
 func TestProjector_ResumeStateIsReadPerUpdate(t *testing.T) {
 	ctx := context.Background()
 	store := monotonic.NewInMemoryStore()
-	backend := newFakeBackend()
+	projectionStore := newFakeProjectionStore()
 
-	p, _ := monotonic.NewProjector("p1", store, countingDispatch(&counterRef{}), backend, 0)
+	p, _ := monotonic.NewProjector("p1", store, countingDispatch(&counterRef{}), projectionStore, 0)
 
 	// Constructed while the store is empty, then events arrive.
 	emitEvent(ctx, t, store, 1)
@@ -421,7 +421,7 @@ func TestProjector_TruncateRunsHandlerAndRewindsState(t *testing.T) {
 		emitEvent(ctx, t, store, i)
 	}
 
-	backend := newFakeBackend()
+	projectionStore := newFakeProjectionStore()
 	cr := &counterRef{}
 	truncated := 0
 	dispatch := countingDispatch(cr).OnTruncate(func(context.Context, *testTx) error {
@@ -429,18 +429,18 @@ func TestProjector_TruncateRunsHandlerAndRewindsState(t *testing.T) {
 		return nil
 	})
 
-	p, err := monotonic.NewProjector("p1", store, dispatch, backend, 0)
+	p, err := monotonic.NewProjector("p1", store, dispatch, projectionStore, 0)
 	if err != nil {
 		t.Fatalf("NewProjector: %v", err)
 	}
 	if _, err := p.Update(ctx); err != nil {
 		t.Fatalf("Update: %v", err)
 	}
-	if got := backend.stateOf("p1").GlobalCounter; got != 3 {
+	if got := projectionStore.stateOf("p1").Cursor; got != 3 {
 		t.Fatalf("counter = %d before truncate, want 3", got)
 	}
 
-	if err := backend.EnqueueTruncate(ctx, "p1"); err != nil {
+	if err := projectionStore.EnqueueTruncate(ctx, "p1"); err != nil {
 		t.Fatalf("EnqueueTruncate: %v", err)
 	}
 
@@ -458,9 +458,9 @@ func TestProjector_TruncateRunsHandlerAndRewindsState(t *testing.T) {
 		t.Errorf("truncate handler ran %d times, want 1", truncated)
 	}
 
-	state := backend.stateOf("p1")
-	if state.GlobalCounter != monotonic.BeforeFirstCounter {
-		t.Errorf("counter = %d after truncate, want BeforeFirstCounter", state.GlobalCounter)
+	state := projectionStore.stateOf("p1")
+	if state.Cursor != monotonic.BeforeFirstCounter {
+		t.Errorf("counter = %d after truncate, want BeforeFirstCounter", state.Cursor)
 	}
 	if state.TruncateRequested {
 		t.Error("TruncateRequested still set after the truncate was serviced")
@@ -485,13 +485,13 @@ func TestProjector_TruncateWithoutHandlerWedgesProjector(t *testing.T) {
 	store := monotonic.NewInMemoryStore()
 	emitEvent(ctx, t, store, 1)
 
-	backend := newFakeBackend()
+	projectionStore := newFakeProjectionStore()
 	cr := &counterRef{}
-	p, _ := monotonic.NewProjector("p1", store, countingDispatch(cr), backend, 0)
+	p, _ := monotonic.NewProjector("p1", store, countingDispatch(cr), projectionStore, 0)
 	if _, err := p.Update(ctx); err != nil {
 		t.Fatalf("Update: %v", err)
 	}
-	if err := backend.EnqueueTruncate(ctx, "p1"); err != nil {
+	if err := projectionStore.EnqueueTruncate(ctx, "p1"); err != nil {
 		t.Fatalf("EnqueueTruncate: %v", err)
 	}
 
@@ -511,24 +511,24 @@ func TestProjector_TruncateWithoutHandlerWedgesProjector(t *testing.T) {
 		t.Errorf("handler ran %d more times while wedged, want 0; a pending truncate must block event application", cr.n-appliedBefore)
 	}
 
-	state := backend.stateOf("p1")
+	state := projectionStore.stateOf("p1")
 	if !state.TruncateRequested {
 		t.Error("TruncateRequested cleared by a failed truncate; the request would be silently dropped")
 	}
-	if state.GlobalCounter != 1 {
-		t.Errorf("counter = %d while wedged, want 1 (unchanged)", state.GlobalCounter)
+	if state.Cursor != 1 {
+		t.Errorf("counter = %d while wedged, want 1 (unchanged)", state.Cursor)
 	}
-	if backend.commitCalls != 1 {
-		t.Errorf("commitCalls = %d, want 1 (only the pre-truncate batch)", backend.commitCalls)
+	if projectionStore.commitCalls != 1 {
+		t.Errorf("commitCalls = %d, want 1 (only the pre-truncate batch)", projectionStore.commitCalls)
 	}
-	if backend.isLocked() {
+	if projectionStore.isLocked() {
 		t.Error("modification lock still held after a wedged Update")
 	}
 
 	// Registering the handler is the way out, and the rebuild then proceeds normally.
 	fixed, _ := monotonic.NewProjector("p1", store, countingDispatch(cr).OnTruncate(func(context.Context, *testTx) error {
 		return nil
-	}), backend, 0)
+	}), projectionStore, 0)
 	result, err := fixed.Update(ctx)
 	if err != nil {
 		t.Fatalf("Update after registering a handler: %v", err)
@@ -536,7 +536,7 @@ func TestProjector_TruncateWithoutHandlerWedgesProjector(t *testing.T) {
 	if !result.Truncated {
 		t.Error("Truncated = false after the handler was registered, want true")
 	}
-	if got := backend.stateOf("p1").GlobalCounter; got != monotonic.BeforeFirstCounter {
+	if got := projectionStore.stateOf("p1").Cursor; got != monotonic.BeforeFirstCounter {
 		t.Errorf("counter = %d after truncate, want BeforeFirstCounter", got)
 	}
 }
@@ -551,9 +551,9 @@ func TestProjector_DrainSurfacesErrNoTruncateHandler(t *testing.T) {
 	store := monotonic.NewInMemoryStore()
 	emitEvent(ctx, t, store, 1)
 
-	backend := newFakeBackend()
-	p, _ := monotonic.NewProjector("p1", store, countingDispatch(&counterRef{}), backend, 0)
-	if err := backend.EnqueueTruncate(ctx, "p1"); err != nil {
+	projectionStore := newFakeProjectionStore()
+	p, _ := monotonic.NewProjector("p1", store, countingDispatch(&counterRef{}), projectionStore, 0)
+	if err := projectionStore.EnqueueTruncate(ctx, "p1"); err != nil {
 		t.Fatalf("EnqueueTruncate: %v", err)
 	}
 
@@ -567,13 +567,13 @@ func TestProjector_RequestTruncateEnqueuesForItsOwnName(t *testing.T) {
 	store := monotonic.NewInMemoryStore()
 	emitEvent(ctx, t, store, 1)
 
-	backend := newFakeBackend()
+	projectionStore := newFakeProjectionStore()
 	truncated := 0
 	dispatch := countingDispatch(&counterRef{}).OnTruncate(func(context.Context, *testTx) error {
 		truncated++
 		return nil
 	})
-	p, _ := monotonic.NewProjector("p1", store, dispatch, backend, 0)
+	p, _ := monotonic.NewProjector("p1", store, dispatch, projectionStore, 0)
 	if _, err := p.Update(ctx); err != nil {
 		t.Fatalf("Update: %v", err)
 	}
@@ -581,7 +581,7 @@ func TestProjector_RequestTruncateEnqueuesForItsOwnName(t *testing.T) {
 	if err := p.RequestTruncate(ctx); err != nil {
 		t.Fatalf("RequestTruncate: %v", err)
 	}
-	if !backend.stateOf("p1").TruncateRequested {
+	if !projectionStore.stateOf("p1").TruncateRequested {
 		t.Fatal("RequestTruncate did not flag the projector's own name")
 	}
 
@@ -599,14 +599,14 @@ func TestProjector_RequestTruncateEnqueuesForItsOwnName(t *testing.T) {
 func TestProjector_RequestTruncateRejectsMissingHandler(t *testing.T) {
 	ctx := context.Background()
 	store := monotonic.NewInMemoryStore()
-	backend := newFakeBackend()
+	projectionStore := newFakeProjectionStore()
 
-	p, _ := monotonic.NewProjector("p1", store, countingDispatch(&counterRef{}), backend, 0)
+	p, _ := monotonic.NewProjector("p1", store, countingDispatch(&counterRef{}), projectionStore, 0)
 
 	if err := p.RequestTruncate(ctx); !errors.Is(err, monotonic.ErrNoTruncateHandler) {
 		t.Fatalf("RequestTruncate err = %v, want ErrNoTruncateHandler", err)
 	}
-	if backend.stateOf("p1").TruncateRequested {
+	if projectionStore.stateOf("p1").TruncateRequested {
 		t.Error("a rejected RequestTruncate still enqueued the truncate")
 	}
 
@@ -622,17 +622,17 @@ func TestProjector_TruncatePropagatesHandlerError(t *testing.T) {
 	store := monotonic.NewInMemoryStore()
 	emitEvent(ctx, t, store, 1)
 
-	backend := newFakeBackend()
+	projectionStore := newFakeProjectionStore()
 	wantErr := errors.New("truncate boom")
 	dispatch := countingDispatch(&counterRef{}).OnTruncate(func(context.Context, *testTx) error {
 		return wantErr
 	})
 
-	p, _ := monotonic.NewProjector("p1", store, dispatch, backend, 0)
+	p, _ := monotonic.NewProjector("p1", store, dispatch, projectionStore, 0)
 	if _, err := p.Update(ctx); err != nil {
 		t.Fatalf("Update: %v", err)
 	}
-	if err := backend.EnqueueTruncate(ctx, "p1"); err != nil {
+	if err := projectionStore.EnqueueTruncate(ctx, "p1"); err != nil {
 		t.Fatalf("EnqueueTruncate: %v", err)
 	}
 
@@ -641,14 +641,14 @@ func TestProjector_TruncatePropagatesHandlerError(t *testing.T) {
 	}
 
 	// The request survives a failed truncate, so the next Update tries again.
-	state := backend.stateOf("p1")
+	state := projectionStore.stateOf("p1")
 	if !state.TruncateRequested {
 		t.Error("TruncateRequested cleared by a failed truncate")
 	}
-	if state.GlobalCounter != 1 {
-		t.Errorf("counter = %d after a failed truncate, want 1 (unchanged)", state.GlobalCounter)
+	if state.Cursor != 1 {
+		t.Errorf("counter = %d after a failed truncate, want 1 (unchanged)", state.Cursor)
 	}
-	if backend.isLocked() {
+	if projectionStore.isLocked() {
 		t.Error("modification lock still held after a failed truncate")
 	}
 }
@@ -658,8 +658,8 @@ func TestProjector_UpdatePropagatesHandlerError(t *testing.T) {
 	store := monotonic.NewInMemoryStore()
 	emitEvent(ctx, t, store, 1)
 
-	backend := newFakeBackend()
-	p, _ := monotonic.NewProjector("p1", store, failingDispatch(errors.New("apply boom")), backend, 0)
+	projectionStore := newFakeProjectionStore()
+	p, _ := monotonic.NewProjector("p1", store, failingDispatch(errors.New("apply boom")), projectionStore, 0)
 
 	if _, err := p.Update(ctx); err == nil {
 		t.Error("expected error from Update when handler fails")
@@ -676,9 +676,9 @@ func TestProjector_BatchIsAllOrNothingOnHandlerError(t *testing.T) {
 	emitEvent(ctx, t, store, 2)
 	emitEvent(ctx, t, store, 3)
 
-	backend := newFakeBackend()
+	projectionStore := newFakeProjectionStore()
 	cr := &counterRef{}
-	p, _ := monotonic.NewProjector("p1", store, failOnNthDispatch(cr, 2, errors.New("boom")), backend, 0)
+	p, _ := monotonic.NewProjector("p1", store, failOnNthDispatch(cr, 2, errors.New("boom")), projectionStore, 0)
 
 	result, err := p.Update(ctx)
 	if err == nil {
@@ -687,13 +687,13 @@ func TestProjector_BatchIsAllOrNothingOnHandlerError(t *testing.T) {
 	if result.AppliedEvents != 0 {
 		t.Errorf("AppliedEvents = %d on a failed batch, want 0", result.AppliedEvents)
 	}
-	if got := backend.stateOf("p1").GlobalCounter; got != monotonic.BeforeFirstCounter {
+	if got := projectionStore.stateOf("p1").Cursor; got != monotonic.BeforeFirstCounter {
 		t.Errorf("counter = %d after a failed batch, want BeforeFirstCounter (nothing committed)", got)
 	}
-	if backend.commitCalls != 0 {
-		t.Errorf("commitCalls = %d on a failed batch, want 0", backend.commitCalls)
+	if projectionStore.commitCalls != 0 {
+		t.Errorf("commitCalls = %d on a failed batch, want 0", projectionStore.commitCalls)
 	}
-	if backend.isLocked() {
+	if projectionStore.isLocked() {
 		t.Error("modification lock still held after a failed batch")
 	}
 }
@@ -703,12 +703,12 @@ func TestProjector_UpdatePropagatesLockError(t *testing.T) {
 	store := monotonic.NewInMemoryStore()
 	emitEvent(ctx, t, store, 1)
 
-	backend := newFakeBackend()
-	backend.lockErr = errors.New("lock boom")
+	projectionStore := newFakeProjectionStore()
+	projectionStore.lockErr = errors.New("lock boom")
 
-	p, _ := monotonic.NewProjector("p1", store, countingDispatch(&counterRef{}), backend, 0)
-	if _, err := p.Update(ctx); !errors.Is(err, backend.lockErr) {
-		t.Fatalf("Update err = %v, want %v", err, backend.lockErr)
+	p, _ := monotonic.NewProjector("p1", store, countingDispatch(&counterRef{}), projectionStore, 0)
+	if _, err := p.Update(ctx); !errors.Is(err, projectionStore.lockErr) {
+		t.Fatalf("Update err = %v, want %v", err, projectionStore.lockErr)
 	}
 }
 
@@ -717,18 +717,18 @@ func TestProjector_UpdatePropagatesCommitError(t *testing.T) {
 	store := monotonic.NewInMemoryStore()
 	emitEvent(ctx, t, store, 1)
 
-	backend := newFakeBackend()
-	backend.commitErr = errors.New("commit boom")
+	projectionStore := newFakeProjectionStore()
+	projectionStore.commitErr = errors.New("commit boom")
 
-	p, _ := monotonic.NewProjector("p1", store, countingDispatch(&counterRef{}), backend, 0)
-	if _, err := p.Update(ctx); !errors.Is(err, backend.commitErr) {
-		t.Fatalf("Update err = %v, want %v", err, backend.commitErr)
+	p, _ := monotonic.NewProjector("p1", store, countingDispatch(&counterRef{}), projectionStore, 0)
+	if _, err := p.Update(ctx); !errors.Is(err, projectionStore.commitErr) {
+		t.Fatalf("Update err = %v, want %v", err, projectionStore.commitErr)
 	}
-	if got := backend.stateOf("p1").GlobalCounter; got != monotonic.BeforeFirstCounter {
+	if got := projectionStore.stateOf("p1").Cursor; got != monotonic.BeforeFirstCounter {
 		t.Errorf("counter = %d after a failed commit, want BeforeFirstCounter", got)
 	}
 	// The failed commit left the transaction open; the projector's deferred Rollback must end it.
-	if backend.isLocked() {
+	if projectionStore.isLocked() {
 		t.Error("modification lock still held after a failed commit")
 	}
 }
@@ -736,8 +736,8 @@ func TestProjector_UpdatePropagatesCommitError(t *testing.T) {
 func TestProjector_DrainReturnsNilWhenCaughtUp(t *testing.T) {
 	ctx := context.Background()
 	store := monotonic.NewInMemoryStore()
-	backend := newFakeBackend()
-	p, _ := monotonic.NewProjector("p1", store, noopDispatch(), backend, 0)
+	projectionStore := newFakeProjectionStore()
+	p, _ := monotonic.NewProjector("p1", store, noopDispatch(), projectionStore, 0)
 
 	// An empty store means Drain has nothing to do and must return rather than wait for events.
 	done := make(chan error, 1)
@@ -766,22 +766,22 @@ func TestProjector_DrainAppliesEveryPendingEventAcrossBatches(t *testing.T) {
 		emitEvent(ctx, t, store, i)
 	}
 
-	backend := newFakeBackend()
+	projectionStore := newFakeProjectionStore()
 	cr := &counterRef{}
-	p, _ := monotonic.NewProjector("p1", store, countingDispatch(cr), backend, 50)
+	p, _ := monotonic.NewProjector("p1", store, countingDispatch(cr), projectionStore, 50)
 
 	if err := p.Drain(ctx); err != nil {
 		t.Fatalf("Drain: %v", err)
 	}
-	if got := backend.stateOf("p1").GlobalCounter; got != int64(numEvents) {
+	if got := projectionStore.stateOf("p1").Cursor; got != int64(numEvents) {
 		t.Errorf("counter = %d, want %d; Drain stopped before catching up", got, numEvents)
 	}
 	if cr.n != numEvents {
 		t.Errorf("handler ran %d times, want %d", cr.n, numEvents)
 	}
 	// 250 events at a batch size of 50 is five commits, not one and not 250.
-	if backend.commitCalls != 5 {
-		t.Errorf("commitCalls = %d, want 5", backend.commitCalls)
+	if projectionStore.commitCalls != 5 {
+		t.Errorf("commitCalls = %d, want 5", projectionStore.commitCalls)
 	}
 }
 
@@ -796,19 +796,19 @@ func TestProjector_DrainServicesAPendingTruncate(t *testing.T) {
 	emitEvent(ctx, t, store, 1)
 	emitEvent(ctx, t, store, 2)
 
-	backend := newFakeBackend()
+	projectionStore := newFakeProjectionStore()
 	cr := &counterRef{}
 	truncated := 0
 	dispatch := countingDispatch(cr).OnTruncate(func(context.Context, *testTx) error {
 		truncated++
 		return nil
 	})
-	p, _ := monotonic.NewProjector("p1", store, dispatch, backend, 0)
+	p, _ := monotonic.NewProjector("p1", store, dispatch, projectionStore, 0)
 	if err := p.Drain(ctx); err != nil {
 		t.Fatalf("Drain: %v", err)
 	}
 
-	if err := backend.EnqueueTruncate(ctx, "p1"); err != nil {
+	if err := projectionStore.EnqueueTruncate(ctx, "p1"); err != nil {
 		t.Fatalf("EnqueueTruncate: %v", err)
 	}
 	cr.n = 0
@@ -822,7 +822,7 @@ func TestProjector_DrainServicesAPendingTruncate(t *testing.T) {
 	if cr.n != 2 {
 		t.Errorf("handler replayed %d events, want 2; Drain returned on the truncate instead of rebuilding", cr.n)
 	}
-	if got := backend.stateOf("p1").GlobalCounter; got != 2 {
+	if got := projectionStore.stateOf("p1").Cursor; got != 2 {
 		t.Errorf("counter = %d, want 2", got)
 	}
 }
@@ -832,9 +832,9 @@ func TestProjector_DrainReturnsErrorFromUpdate(t *testing.T) {
 	store := monotonic.NewInMemoryStore()
 	emitEvent(ctx, t, store, 1)
 
-	backend := newFakeBackend()
+	projectionStore := newFakeProjectionStore()
 	wantErr := errors.New("drain boom")
-	p, _ := monotonic.NewProjector("p1", store, failingDispatch(wantErr), backend, 0)
+	p, _ := monotonic.NewProjector("p1", store, failingDispatch(wantErr), projectionStore, 0)
 
 	err := p.Drain(ctx)
 	if !errors.Is(err, wantErr) {
@@ -852,8 +852,8 @@ func TestProjector_DrainStopsOnContextCancellation(t *testing.T) {
 	for i := int64(1); i <= 5000; i++ {
 		emitEvent(context.Background(), t, store, i)
 	}
-	backend := newFakeBackend()
-	p, _ := monotonic.NewProjector("p1", store, countingDispatch(&counterRef{}), backend, 1)
+	projectionStore := newFakeProjectionStore()
+	p, _ := monotonic.NewProjector("p1", store, countingDispatch(&counterRef{}), projectionStore, 1)
 
 	done := make(chan error, 1)
 	go func() { done <- p.Drain(ctx) }()
@@ -872,8 +872,8 @@ func TestProjector_DrainStopsOnContextCancellation(t *testing.T) {
 
 func TestProjector_NameRequired(t *testing.T) {
 	store := monotonic.NewInMemoryStore()
-	backend := newFakeBackend()
-	_, err := monotonic.NewProjector("", store, noopDispatch(), backend, 0)
+	projectionStore := newFakeProjectionStore()
+	_, err := monotonic.NewProjector("", store, noopDispatch(), projectionStore, 0)
 	if err == nil {
 		t.Error("expected error when name is empty")
 	}
@@ -890,13 +890,13 @@ func TestDrainProjectors_CatchesUpEveryProjector(t *testing.T) {
 		emitEvent(ctx, t, store, i)
 	}
 
-	backend := newFakeBackend()
+	projectionStore := newFakeProjectionStore()
 	counters := map[string]*counterRef{}
 	drainers := make([]monotonic.ProjectorDrainer, 0, 3)
 	for _, name := range []string{"a", "b", "c"} {
 		cr := &counterRef{}
 		counters[name] = cr
-		p, _ := monotonic.NewProjector(name, store, countingDispatch(cr), backend, 7)
+		p, _ := monotonic.NewProjector(name, store, countingDispatch(cr), projectionStore, 7)
 		drainers = append(drainers, p)
 	}
 
@@ -905,7 +905,7 @@ func TestDrainProjectors_CatchesUpEveryProjector(t *testing.T) {
 	}
 
 	for _, name := range []string{"a", "b", "c"} {
-		if got := backend.stateOf(name).GlobalCounter; got != 20 {
+		if got := projectionStore.stateOf(name).Cursor; got != 20 {
 			t.Errorf("projector %q counter = %d, want 20", name, got)
 		}
 		if got := counters[name].n; got != 20 {
@@ -921,10 +921,10 @@ func TestDrainProjectors_ReturnsErrorWhenOneProjectorFails(t *testing.T) {
 	store := monotonic.NewInMemoryStore()
 	emitEvent(ctx, t, store, 1)
 
-	backend := newFakeBackend()
+	projectionStore := newFakeProjectionStore()
 	wantErr := errors.New("fail")
-	failP, _ := monotonic.NewProjector("fail", store, failingDispatch(wantErr), backend, 0)
-	okP, _ := monotonic.NewProjector("ok", store, noopDispatch(), backend, 0)
+	failP, _ := monotonic.NewProjector("fail", store, failingDispatch(wantErr), projectionStore, 0)
+	okP, _ := monotonic.NewProjector("ok", store, noopDispatch(), projectionStore, 0)
 
 	err := monotonic.DrainProjectors(ctx, failP, okP)
 	if !errors.Is(err, wantErr) {
@@ -958,8 +958,8 @@ func TestProjector_DriveBacksOffAndPlateausOnPersistentError(t *testing.T) {
 
 	store := monotonic.NewInMemoryStore()
 	emitEvent(ctx, t, store, 1)
-	backend := newFakeBackend()
-	p, _ := monotonic.NewProjector("p1", store, failingDispatch(errors.New("always boom")), backend, 0)
+	projectionStore := newFakeProjectionStore()
+	p, _ := monotonic.NewProjector("p1", store, failingDispatch(errors.New("always boom")), projectionStore, 0)
 
 	// Backoff is asked for a duration once per failure; the duration itself is kept tiny so the
 	// test is fast, and the schedule is asserted from the recorded attempt counters.
@@ -1002,7 +1002,7 @@ func TestProjector_DriveResetsBackoffAfterSuccess(t *testing.T) {
 	store := monotonic.NewInMemoryStore()
 	emitEvent(ctx, t, store, 1)
 	emitEvent(ctx, t, store, 2)
-	backend := newFakeBackend()
+	projectionStore := newFakeProjectionStore()
 
 	// Odd calls fail, even calls succeed. With a batch size of one that makes each Update a single
 	// handler call, so the run is: fail, succeed, fail, succeed.
@@ -1014,7 +1014,7 @@ func TestProjector_DriveResetsBackoffAfterSuccess(t *testing.T) {
 		}
 		return nil
 	})
-	p, _ := monotonic.NewProjector("p1", store, dispatch, backend, 1)
+	p, _ := monotonic.NewProjector("p1", store, dispatch, projectionStore, 1)
 
 	var attempts []int
 	retry := &monotonic.Retry{MaxAttempts: 5, Backoff: recordingBackoff(&attempts, time.Millisecond)}
@@ -1034,7 +1034,7 @@ func TestProjector_DriveResetsBackoffAfterSuccess(t *testing.T) {
 			t.Fatalf("backoff lookups = %v, want %v; the failure counter did not reset after the success", attempts, want)
 		}
 	}
-	if got := backend.stateOf("p1").GlobalCounter; got != 2 {
+	if got := projectionStore.stateOf("p1").Cursor; got != 2 {
 		t.Errorf("counter = %d, want 2; Drive did not recover and commit both events", got)
 	}
 }
@@ -1047,7 +1047,7 @@ func TestProjector_DriveReturnsContextErrorOnContextEnd(t *testing.T) {
 	newProjector := func(dispatch *monotonic.Dispatch[*testTx]) *monotonic.Projector[*testTx] {
 		store := monotonic.NewInMemoryStore()
 		emitEvent(context.Background(), t, store, 1)
-		p, _ := monotonic.NewProjector("p1", store, dispatch, newFakeBackend(), 0)
+		p, _ := monotonic.NewProjector("p1", store, dispatch, newFakeProjectionStore(), 0)
 		return p
 	}
 
@@ -1104,9 +1104,9 @@ func TestProjector_DriveSurvivesAPermanentlyWedgedProjector(t *testing.T) {
 
 	store := monotonic.NewInMemoryStore()
 	emitEvent(ctx, t, store, 1)
-	backend := newFakeBackend()
-	p, _ := monotonic.NewProjector("p1", store, countingDispatch(&counterRef{}), backend, 0)
-	if err := backend.EnqueueTruncate(ctx, "p1"); err != nil {
+	projectionStore := newFakeProjectionStore()
+	p, _ := monotonic.NewProjector("p1", store, countingDispatch(&counterRef{}), projectionStore, 0)
+	if err := projectionStore.EnqueueTruncate(ctx, "p1"); err != nil {
 		t.Fatalf("EnqueueTruncate: %v", err)
 	}
 
@@ -1130,11 +1130,11 @@ func TestDriveProjectors_AllStopOnContextCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	store := monotonic.NewInMemoryStore()
 	emitEvent(ctx, t, store, 1)
-	backend := newFakeBackend()
+	projectionStore := newFakeProjectionStore()
 
 	makeDriver := func(name string) monotonic.ProjectorDriver {
 		// Every projector fails forever, which is exactly what DriveProjectors must tolerate.
-		p, _ := monotonic.NewProjector(name, store, failingDispatch(errors.New("boom")), backend, 0)
+		p, _ := monotonic.NewProjector(name, store, failingDispatch(errors.New("boom")), projectionStore, 0)
 		return p
 	}
 
@@ -1171,10 +1171,10 @@ func TestProjector_InitialCounterStartReplaysEverything(t *testing.T) {
 		emitEvent(ctx, t, store, i)
 	}
 
-	backend := newFakeBackend()
+	projectionStore := newFakeProjectionStore()
 	cr := &counterRef{}
 	// No option at all is the default, and must behave exactly as before.
-	p, _ := monotonic.NewProjector("p1", store, countingDispatch(cr), backend, 0)
+	p, _ := monotonic.NewProjector("p1", store, countingDispatch(cr), projectionStore, 0)
 
 	if err := p.Drain(ctx); err != nil {
 		t.Fatalf("Drain: %v", err)
@@ -1191,9 +1191,9 @@ func TestProjector_InitialCounterForwardSkipsExistingHistory(t *testing.T) {
 		emitEvent(ctx, t, store, i)
 	}
 
-	backend := newFakeBackend()
+	projectionStore := newFakeProjectionStore()
 	cr := &counterRef{}
-	p, _ := monotonic.NewProjector("p1", store, countingDispatch(cr), backend, 0, monotonic.WithInitialCounterForward())
+	p, _ := monotonic.NewProjector("p1", store, countingDispatch(cr), projectionStore, 0, monotonic.WithInitialCounterForward())
 
 	if err := p.Drain(ctx); err != nil {
 		t.Fatalf("Drain: %v", err)
@@ -1201,7 +1201,7 @@ func TestProjector_InitialCounterForwardSkipsExistingHistory(t *testing.T) {
 	if cr.n != 0 {
 		t.Errorf("handler ran %d times, want 0; history before deployment must be skipped", cr.n)
 	}
-	if got := backend.stateOf("p1").GlobalCounter; got != 5 {
+	if got := projectionStore.stateOf("p1").Cursor; got != 5 {
 		t.Errorf("counter = %d, want 5 (the stream head at first Update)", got)
 	}
 
@@ -1219,9 +1219,9 @@ func TestProjector_InitialCounterForwardSkipsExistingHistory(t *testing.T) {
 func TestProjector_InitialCounterForwardOnEmptyStoreStartsAtZero(t *testing.T) {
 	ctx := context.Background()
 	store := monotonic.NewInMemoryStore()
-	backend := newFakeBackend()
+	projectionStore := newFakeProjectionStore()
 	cr := &counterRef{}
-	p, _ := monotonic.NewProjector("p1", store, countingDispatch(cr), backend, 0, monotonic.WithInitialCounterForward())
+	p, _ := monotonic.NewProjector("p1", store, countingDispatch(cr), projectionStore, 0, monotonic.WithInitialCounterForward())
 
 	if err := p.Drain(ctx); err != nil {
 		t.Fatalf("Drain: %v", err)
@@ -1244,9 +1244,9 @@ func TestProjector_InitialCounterExplicitStartsAtGivenCounter(t *testing.T) {
 		emitEvent(ctx, t, store, i)
 	}
 
-	backend := newFakeBackend()
+	projectionStore := newFakeProjectionStore()
 	cr := &counterRef{}
-	p, _ := monotonic.NewProjector("p1", store, countingDispatch(cr), backend, 0, monotonic.WithInitialCounterAt(3))
+	p, _ := monotonic.NewProjector("p1", store, countingDispatch(cr), projectionStore, 0, monotonic.WithInitialCounterAt(3))
 
 	if err := p.Drain(ctx); err != nil {
 		t.Fatalf("Drain: %v", err)
@@ -1254,7 +1254,7 @@ func TestProjector_InitialCounterExplicitStartsAtGivenCounter(t *testing.T) {
 	if cr.n != 2 {
 		t.Errorf("handler ran %d times, want 2 (events 4 and 5)", cr.n)
 	}
-	if got := backend.stateOf("p1").GlobalCounter; got != 5 {
+	if got := projectionStore.stateOf("p1").Cursor; got != 5 {
 		t.Errorf("counter = %d, want 5", got)
 	}
 }
@@ -1269,8 +1269,8 @@ func TestProjector_InitialCounterAppliesOnlyWhenStateIsCreated(t *testing.T) {
 		emitEvent(ctx, t, store, i)
 	}
 
-	backend := newFakeBackend()
-	first, _ := monotonic.NewProjector("p1", store, countingDispatch(&counterRef{}), backend, 0, monotonic.WithInitialCounterForward())
+	projectionStore := newFakeProjectionStore()
+	first, _ := monotonic.NewProjector("p1", store, countingDispatch(&counterRef{}), projectionStore, 0, monotonic.WithInitialCounterForward())
 	if err := first.Drain(ctx); err != nil {
 		t.Fatalf("first Drain: %v", err)
 	}
@@ -1281,7 +1281,7 @@ func TestProjector_InitialCounterAppliesOnlyWhenStateIsCreated(t *testing.T) {
 
 	// A restart: same name, same Forward configuration, fresh Projector.
 	cr := &counterRef{}
-	restarted, _ := monotonic.NewProjector("p1", store, countingDispatch(cr), backend, 0, monotonic.WithInitialCounterForward())
+	restarted, _ := monotonic.NewProjector("p1", store, countingDispatch(cr), projectionStore, 0, monotonic.WithInitialCounterForward())
 	if err := restarted.Drain(ctx); err != nil {
 		t.Fatalf("restarted Drain: %v", err)
 	}
@@ -1289,8 +1289,8 @@ func TestProjector_InitialCounterAppliesOnlyWhenStateIsCreated(t *testing.T) {
 	if cr.n != 2 {
 		t.Errorf("handler ran %d times after restart, want 2; a restart must resume from persisted state, not re-skip to the head", cr.n)
 	}
-	if len(backend.createdWith) != 1 {
-		t.Errorf("state created %d times, want exactly 1", len(backend.createdWith))
+	if len(projectionStore.createdWith) != 1 {
+		t.Errorf("state created %d times, want exactly 1", len(projectionStore.createdWith))
 	}
 }
 
@@ -1301,8 +1301,8 @@ func TestProjector_InitialCounterForwardResolvesStreamHeadOnce(t *testing.T) {
 	store := &countingStore{Store: monotonic.NewInMemoryStore()}
 	emitEvent(ctx, t, store, 1)
 
-	backend := newFakeBackend()
-	p, _ := monotonic.NewProjector("p1", store, countingDispatch(&counterRef{}), backend, 0, monotonic.WithInitialCounterForward())
+	projectionStore := newFakeProjectionStore()
+	p, _ := monotonic.NewProjector("p1", store, countingDispatch(&counterRef{}), projectionStore, 0, monotonic.WithInitialCounterForward())
 
 	for i := 0; i < 5; i++ {
 		if err := p.Drain(ctx); err != nil {
@@ -1319,7 +1319,7 @@ func TestProjector_InitialCounterForwardPropagatesStoreError(t *testing.T) {
 	wantErr := errors.New("head boom")
 	store := &countingStore{Store: monotonic.NewInMemoryStore(), maxGlobalCounterErr: wantErr, failuresRemaining: -1}
 
-	p, _ := monotonic.NewProjector("p1", store, countingDispatch(&counterRef{}), newFakeBackend(), 0, monotonic.WithInitialCounterForward())
+	p, _ := monotonic.NewProjector("p1", store, countingDispatch(&counterRef{}), newFakeProjectionStore(), 0, monotonic.WithInitialCounterForward())
 
 	if _, err := p.Update(ctx); !errors.Is(err, wantErr) {
 		t.Errorf("Update err = %v, want %v", err, wantErr)
@@ -1340,10 +1340,10 @@ func TestProjector_InitialCounterForwardRetriesAfterFailedLookup(t *testing.T) {
 	emitEvent(ctx, t, inner, 1)
 	emitEvent(ctx, t, inner, 2)
 
-	backend := newFakeBackend()
+	projectionStore := newFakeProjectionStore()
 	cr := &counterRef{}
 	// The same Projector instance throughout: recovery must not need a restart.
-	p, _ := monotonic.NewProjector("p1", store, countingDispatch(cr), backend, 0, monotonic.WithInitialCounterForward())
+	p, _ := monotonic.NewProjector("p1", store, countingDispatch(cr), projectionStore, 0, monotonic.WithInitialCounterForward())
 
 	for attempt := 0; attempt < 2; attempt++ {
 		if _, err := p.Update(ctx); !errors.Is(err, wantErr) {
@@ -1355,7 +1355,7 @@ func TestProjector_InitialCounterForwardRetriesAfterFailedLookup(t *testing.T) {
 	if _, err := p.Update(ctx); err != nil {
 		t.Fatalf("Update after the store recovered: %v", err)
 	}
-	if got := backend.stateOf("p1").GlobalCounter; got != 2 {
+	if got := projectionStore.stateOf("p1").Cursor; got != 2 {
 		t.Errorf("counter = %d, want 2 (the stream head)", got)
 	}
 	if cr.n != 0 {
@@ -1384,8 +1384,8 @@ func TestProjector_InitialCounterForwardSurvivesLookupFailureUnderDrive(t *testi
 	store := &countingStore{Store: inner, maxGlobalCounterErr: errors.New("head unavailable"), failuresRemaining: 3}
 	emitEvent(context.Background(), t, inner, 1)
 
-	backend := newFakeBackend()
-	p, _ := monotonic.NewProjector("p1", store, countingDispatch(&counterRef{}), backend, 0, monotonic.WithInitialCounterForward())
+	projectionStore := newFakeProjectionStore()
+	p, _ := monotonic.NewProjector("p1", store, countingDispatch(&counterRef{}), projectionStore, 0, monotonic.WithInitialCounterForward())
 
 	done := make(chan error, 1)
 	go func() {
@@ -1394,7 +1394,7 @@ func TestProjector_InitialCounterForwardSurvivesLookupFailureUnderDrive(t *testi
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if backend.stateOf("p1").GlobalCounter == 1 {
+		if projectionStore.stateOf("p1").Cursor == 1 {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -1402,25 +1402,25 @@ func TestProjector_InitialCounterForwardSurvivesLookupFailureUnderDrive(t *testi
 	cancel()
 	<-done
 
-	if got := backend.stateOf("p1").GlobalCounter; got != 1 {
+	if got := projectionStore.stateOf("p1").Cursor; got != 1 {
 		t.Errorf("counter = %d, want 1; Drive never recovered from the failed head lookups", got)
 	}
 }
 
 func TestNewProjector_RejectsInitialCounterBelowStart(t *testing.T) {
 	store := monotonic.NewInMemoryStore()
-	backend := newFakeBackend()
+	projectionStore := newFakeProjectionStore()
 
 	// No event log position lies below BeforeFirstCounter.
 	for _, counter := range []int64{monotonic.BeforeFirstCounter - 1, math.MinInt64} {
-		if _, err := monotonic.NewProjector("p1", store, noopDispatch(), backend, 0, monotonic.WithInitialCounterAt(counter)); err == nil {
+		if _, err := monotonic.NewProjector("p1", store, noopDispatch(), projectionStore, 0, monotonic.WithInitialCounterAt(counter)); err == nil {
 			t.Errorf("NewProjector with initial counter %d returned no error, want one", counter)
 		}
 	}
 
 	// The boundaries themselves must be accepted.
 	for _, counter := range []int64{monotonic.BeforeFirstCounter, 0, math.MaxInt64} {
-		if _, err := monotonic.NewProjector("p1", store, noopDispatch(), backend, 0, monotonic.WithInitialCounterAt(counter)); err != nil {
+		if _, err := monotonic.NewProjector("p1", store, noopDispatch(), projectionStore, 0, monotonic.WithInitialCounterAt(counter)); err != nil {
 			t.Errorf("NewProjector with initial counter %d: %v", counter, err)
 		}
 	}
@@ -1434,25 +1434,25 @@ func TestProjector_TruncateUnavailableForForward(t *testing.T) {
 	ctx := context.Background()
 	store := monotonic.NewInMemoryStore()
 	emitEvent(ctx, t, store, 1)
-	backend := newFakeBackend()
+	projectionStore := newFakeProjectionStore()
 
 	truncated := 0
 	dispatch := countingDispatch(&counterRef{}).OnTruncate(func(context.Context, *testTx) error {
 		truncated++
 		return nil
 	})
-	p, _ := monotonic.NewProjector("p1", store, dispatch, backend, 0, monotonic.WithInitialCounterForward())
+	p, _ := monotonic.NewProjector("p1", store, dispatch, projectionStore, 0, monotonic.WithInitialCounterForward())
 
 	// The front door refuses, and nothing is enqueued.
 	if err := p.RequestTruncate(ctx); !errors.Is(err, monotonic.ErrInitialCounterNotReproducible) {
 		t.Fatalf("RequestTruncate err = %v, want ErrInitialCounterNotReproducible", err)
 	}
-	if backend.stateOf("p1").TruncateRequested {
+	if projectionStore.stateOf("p1").TruncateRequested {
 		t.Error("a rejected RequestTruncate still enqueued the truncate")
 	}
 
-	// The backstop refuses too, since the flag can be set straight on the backend.
-	if err := backend.EnqueueTruncate(ctx, "p1"); err != nil {
+	// The backstop refuses too, since the flag can be set straight on the projection store.
+	if err := projectionStore.EnqueueTruncate(ctx, "p1"); err != nil {
 		t.Fatalf("EnqueueTruncate: %v", err)
 	}
 	if _, err := p.Update(ctx); !errors.Is(err, monotonic.ErrInitialCounterNotReproducible) {
@@ -1461,7 +1461,7 @@ func TestProjector_TruncateUnavailableForForward(t *testing.T) {
 	if truncated != 0 {
 		t.Errorf("truncate handler ran %d times, want 0", truncated)
 	}
-	if !backend.stateOf("p1").TruncateRequested {
+	if !projectionStore.stateOf("p1").TruncateRequested {
 		t.Error("TruncateRequested cleared by a refused truncate")
 	}
 }
@@ -1476,14 +1476,14 @@ func TestProjector_TruncateRewindsToExplicitInitialCounter(t *testing.T) {
 		emitEvent(ctx, t, store, i)
 	}
 
-	backend := newFakeBackend()
+	projectionStore := newFakeProjectionStore()
 	cr := &counterRef{}
 	truncated := 0
 	dispatch := countingDispatch(cr).OnTruncate(func(context.Context, *testTx) error {
 		truncated++
 		return nil
 	})
-	p, _ := monotonic.NewProjector("p1", store, dispatch, backend, 0, monotonic.WithInitialCounterAt(4))
+	p, _ := monotonic.NewProjector("p1", store, dispatch, projectionStore, 0, monotonic.WithInitialCounterAt(4))
 
 	if err := p.Drain(ctx); err != nil {
 		t.Fatalf("Drain: %v", err)
@@ -1507,11 +1507,11 @@ func TestProjector_TruncateRewindsToExplicitInitialCounter(t *testing.T) {
 	if truncated != 1 {
 		t.Errorf("truncate handler ran %d times, want 1", truncated)
 	}
-	if got := backend.stateOf("p1").GlobalCounter; got != 4 {
+	if got := projectionStore.stateOf("p1").Cursor; got != 4 {
 		t.Errorf("counter = %d after truncate, want 4 (the explicit start), not 0", got)
 	}
-	if result.AdvancedToGlobalCounter != 4 {
-		t.Errorf("AdvancedToGlobalCounter = %d, want 4", result.AdvancedToGlobalCounter)
+	if result.AdvancedToCursor != 4 {
+		t.Errorf("AdvancedToCursor = %d, want 4", result.AdvancedToCursor)
 	}
 
 	// The rebuild replays only the events above the explicit start.
@@ -1531,9 +1531,9 @@ func TestProjector_TruncateAvailableAfterLeavingForward(t *testing.T) {
 	store := monotonic.NewInMemoryStore()
 	emitEvent(ctx, t, store, 1)
 	emitEvent(ctx, t, store, 2)
-	backend := newFakeBackend()
+	projectionStore := newFakeProjectionStore()
 
-	forward, _ := monotonic.NewProjector("p1", store, countingDispatch(&counterRef{}), backend, 0, monotonic.WithInitialCounterForward())
+	forward, _ := monotonic.NewProjector("p1", store, countingDispatch(&counterRef{}), projectionStore, 0, monotonic.WithInitialCounterForward())
 	if err := forward.Drain(ctx); err != nil {
 		t.Fatalf("Drain: %v", err)
 	}
@@ -1544,8 +1544,8 @@ func TestProjector_TruncateAvailableAfterLeavingForward(t *testing.T) {
 		truncated++
 		return nil
 	})
-	// Same name and backend, now configured to start from zero.
-	zeroed, _ := monotonic.NewProjector("p1", store, dispatch, backend, 0)
+	// Same name and projection store, now configured to start from zero.
+	zeroed, _ := monotonic.NewProjector("p1", store, dispatch, projectionStore, 0)
 
 	if err := zeroed.RequestTruncate(ctx); err != nil {
 		t.Fatalf("RequestTruncate after moving to zero: %v", err)

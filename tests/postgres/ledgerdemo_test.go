@@ -11,7 +11,7 @@ import (
 func TestLedgerDemo_EndToEnd(t *testing.T) {
 	ctx := context.Background()
 	store := testStore(t)
-	backend := resetProjectorState(t)
+	projectionStore := resetProjectorState(t)
 
 	// Migrate the demo's own projection tables.
 	if _, err := sharedPool.Exec(ctx, `DROP TABLE IF EXISTS account_balances; DROP TABLE IF EXISTS ledger_stats`); err != nil {
@@ -64,11 +64,11 @@ func TestLedgerDemo_EndToEnd(t *testing.T) {
 	}
 
 	// Run both projectors.
-	balanceProj, err := monotonic.NewProjector(ledgerdemo.ProjectorBalance, store, ledgerdemo.NewBalanceDispatch(), backend, 0)
+	balanceProj, err := monotonic.NewProjector(ledgerdemo.ProjectorBalance, store, ledgerdemo.NewBalanceDispatch(), projectionStore, 0)
 	if err != nil {
 		t.Fatalf("balance projector: %v", err)
 	}
-	statsProj, err := monotonic.NewProjector(ledgerdemo.ProjectorStats, store, ledgerdemo.NewStatsDispatch(), backend, 0)
+	statsProj, err := monotonic.NewProjector(ledgerdemo.ProjectorStats, store, ledgerdemo.NewStatsDispatch(), projectionStore, 0)
 	if err != nil {
 		t.Fatalf("stats projector: %v", err)
 	}
@@ -122,7 +122,7 @@ func TestLedgerDemo_EndToEnd(t *testing.T) {
 	if err := alice.AcceptThenApply(ctx, monotonic.NewEvent(ledgerdemo.EventFundsDeposited, ledgerdemo.FundsMovedPayload{Amount: 5})); err != nil {
 		t.Fatalf("second deposit: %v", err)
 	}
-	resumed, err := monotonic.NewProjector(ledgerdemo.ProjectorBalance, store, ledgerdemo.NewBalanceDispatch(), backend, 0)
+	resumed, err := monotonic.NewProjector(ledgerdemo.ProjectorBalance, store, ledgerdemo.NewBalanceDispatch(), projectionStore, 0)
 	if err != nil {
 		t.Fatalf("resume balance: %v", err)
 	}

@@ -186,7 +186,7 @@ func TestAppendNext_StaleAppendStillConflicts(t *testing.T) {
 func TestAppendNext_CaptureAndProject(t *testing.T) {
 	ctx := context.Background()
 	store := testStore(t)
-	backend := resetProjectorState(t)
+	projectionStore := resetProjectorState(t)
 	resetProjectionTable(t, "captured_scores")
 
 	type scored struct {
@@ -220,7 +220,7 @@ func TestAppendNext_CaptureAndProject(t *testing.T) {
 			_, err := tx.Exec(ctx, `TRUNCATE captured_scores`)
 			return err
 		})
-	projector, err := monotonic.NewProjector("captured-scores", store, dispatch, backend, 0)
+	projector, err := monotonic.NewProjector("captured-scores", store, dispatch, projectionStore, 0)
 	if err != nil {
 		t.Fatalf("NewProjector: %v", err)
 	}

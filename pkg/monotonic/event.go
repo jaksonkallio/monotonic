@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// EventFilter selects events from the global stream by aggregate type, aggregate ID, and/or event type.
+// EventFilter selects events from the global log by aggregate type, aggregate ID, and/or event type.
 // Non-empty fields must match for an event to pass the filter.
 // `EventType` may only be provided if `AggregateType` is also provided, because event types are namespaced by the aggregate that emits them.
 type EventFilter struct {

@@ -26,15 +26,15 @@ import (
 // translates it into t.Skip so `go test ./...` stays green on machines without Docker.
 var ErrDockerUnavailable = errors.New("docker unavailable")
 
-// Components bundles everything Harness produces. The pool, store, and backend share
+// Components bundles everything Harness produces. The pool, store, and projection store share
 // the same underlying Postgres instance; the schema (events + projector_state) has
 // already been migrated.
 //
 // Implementers are responsible for any application-specific schema migrations on top.
 type Components struct {
-	Pool    *pgxpool.Pool
-	Store   *pgstore.Store
-	Backend *pgstore.ProjectorBackend
+	Pool            *pgxpool.Pool
+	Store           *pgstore.Store
+	ProjectionStore *pgstore.ProjectionStore
 }
 
 var (
@@ -104,11 +104,11 @@ func boot() (Components, error) {
 	if err := store.Migrate(ctx); err != nil {
 		return Components{}, err
 	}
-	backend := pgstore.NewProjectorBackend(pool)
-	if err := backend.Migrate(ctx); err != nil {
+	projectionStore := pgstore.NewProjectionStore(pool)
+	if err := projectionStore.Migrate(ctx); err != nil {
 		return Components{}, err
 	}
-	return Components{Pool: pool, Store: store, Backend: backend}, nil
+	return Components{Pool: pool, Store: store, ProjectionStore: projectionStore}, nil
 }
 
 // classifyBootError wraps the docker-unavailable sentinel for common boot failures

@@ -67,7 +67,7 @@ func assertDenseAndGloballyOrdered(tb testing.TB, aggregateType, aggregateID str
 	return n
 }
 
-// waitForLockWaiter blocks until some backend is waiting for the global ordering lock, failing the test if none appears.
+// waitForLockWaiter blocks until some projection store is waiting for the global ordering lock, failing the test if none appears.
 func waitForLockWaiter(tb testing.TB) {
 	tb.Helper()
 	deadline := time.Now().Add(5 * time.Second)
