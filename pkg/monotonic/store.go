@@ -7,8 +7,16 @@ import (
 	"time"
 )
 
-// Store is the interface for event persistence.
+// Store is the interface for event persistence: the write side and per-aggregate reads in AggregateStore, plus the read side projectors consume in GlobalLog.
+// Code that needs only one side should depend on that side, so its dependency says what it actually does.
 type Store interface {
+	AggregateStore
+	GlobalLog
+}
+
+// AggregateStore is the per-aggregate side of a Store: reading an aggregate's history and appending to aggregates' histories.
+// Hydrate and AggregateBase depend on it.
+type AggregateStore interface {
 	// LoadAggregateEvents returns events for an aggregate in counter order; only events with counter > afterCounter are returned (pass 0 for all).
 	LoadAggregateEvents(ctx context.Context, aggregateType, aggregateID string, afterCounter int64) ([]AcceptedEvent, error)
 
@@ -22,7 +30,11 @@ type Store interface {
 	// Nothing deduplicates: calling it twice with the same events appends them twice.
 	// It returns the events as stored, in the order given, with Counter, GlobalCounter, and AcceptedAt filled in.
 	AppendNext(ctx context.Context, events ...PendingEvent) ([]AggregateEvent, error)
+}
 
+// GlobalLog is the read side of a Store: every aggregate's events in one stream, ordered by global counter.
+// NewProjector depends on it, since a projector only ever reads.
+type GlobalLog interface {
 	// LoadGlobalEvents returns events matching any of the EventFilters with global counter > afterGlobalCounter, ordered by global counter; an empty filter list returns no events. Limit caps the number of returned events; 0 means no limit.
 	LoadGlobalEvents(ctx context.Context, filters []EventFilter, afterGlobalCounter int64, limit int) ([]AggregateEvent, error)
 

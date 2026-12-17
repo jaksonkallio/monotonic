@@ -9,7 +9,7 @@ import (
 
 // EmitEvents appends events directly to the store for the given aggregate, bypassing aggregate validation.
 // Useful in projection tests where you want to seed events without wiring up a real aggregate.
-func EmitEvents(ctx context.Context, store monotonic.Store, aggType, aggID string, events ...monotonic.Event) error {
+func EmitEvents(ctx context.Context, store monotonic.AggregateStore, aggType, aggID string, events ...monotonic.Event) error {
 	existing, err := store.LoadAggregateEvents(ctx, aggType, aggID, 0)
 	if err != nil {
 		return err

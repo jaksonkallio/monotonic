@@ -262,6 +262,8 @@ func applyAccountClosed(ctx context.Context, tx *m.InMemoryProjectionTx[AccountS
 
 ## Store Implementations and Global Counters
 
+The `Store` interface is made of two halves: `AggregateStore`, the per-aggregate reads and appends that aggregates use, and `GlobalLog`, the global event stream that projectors read. `Hydrate` takes an `AggregateStore` and `NewProjector` takes a `GlobalLog`, and any `Store` is both.
+
 You can implement your own store as long as the store is capable of enforcing:
 - Per-aggregate atomic read-then-insert of dense counters.
 - Assigning the next per-aggregate counter itself for `AppendNext`, without ever handing two writers the same counter.

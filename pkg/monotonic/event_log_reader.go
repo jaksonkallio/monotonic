@@ -27,7 +27,7 @@ type EventLogReader[Tx ModificationTx, E Counted] interface {
 	LoadEvents(ctx context.Context, tx Tx, afterCounter int64, limit int) ([]E, error)
 }
 
-// TxGlobalEventLoader is optionally implemented by a Store whose global stream can be read inside a ProjectorBackend's transactions.
+// TxGlobalEventLoader is optionally implemented by a GlobalLog whose stream can be read inside a ProjectorBackend's transactions.
 // When the store implements it for the backend's transaction type, NewProjector reads through the projector's transaction, which avoids the deadlock EventLogReader describes.
 // This assumes the store and the backend are on the same database.
 type TxGlobalEventLoader[Tx ModificationTx] interface {
@@ -95,10 +95,10 @@ func (e AggregateEvent) ProjectorCounter() int64 {
 	return e.Event.GlobalCounter
 }
 
-// storeLogReader adapts an aggregate Store to an EventLogReader, reading only the events the dispatch has handlers for.
+// storeLogReader adapts a GlobalLog to an EventLogReader, reading only the events the dispatch has handlers for.
 // The filters are read from the dispatch on every load rather than captured once, so handlers registered after the projector is built are still subscribed.
 type storeLogReader[Tx ModificationTx] struct {
-	store    Store
+	store    GlobalLog
 	dispatch *Dispatch[Tx]
 }
 

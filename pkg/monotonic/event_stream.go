@@ -9,7 +9,7 @@ import (
 type eventStream struct {
 	ID      AggregateID
 	counter int64
-	store   Store
+	store   AggregateStore
 }
 
 // Counter returns the number of events that have been applied
