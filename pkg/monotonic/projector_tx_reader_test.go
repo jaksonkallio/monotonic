@@ -8,34 +8,27 @@ import (
 	"github.com/jaksonkallio/monotonic/pkg/monotonic"
 )
 
-// txSliceLogReader is a sliceLogReader that can also read through the projector's transaction, counting which path each load took.
-type txSliceLogReader struct {
+// txWritingLogReader is a sliceLogReader that writes through the transaction it is handed, to show which transaction that is.
+type txWritingLogReader struct {
 	*sliceLogReader
-	poolLoads, txLoads atomic.Int64
 }
 
-func (r *txSliceLogReader) LoadEvents(ctx context.Context, afterCounter int64, limit int) ([]gameEvent, error) {
-	r.poolLoads.Add(1)
-	return r.sliceLogReader.LoadEvents(ctx, afterCounter, limit)
-}
-
-func (r *txSliceLogReader) LoadEventsTx(ctx context.Context, tx scoreTx, afterCounter int64, limit int) ([]gameEvent, error) {
-	r.txLoads.Add(1)
+func (r txWritingLogReader) LoadEvents(ctx context.Context, tx scoreTx, afterCounter int64, limit int) ([]gameEvent, error) {
 	// A write through tx only reaches the committed projection if tx is the projector's own transaction.
 	tx.Set("reader-saw-tx", 1)
-	return r.sliceLogReader.LoadEvents(ctx, afterCounter, limit)
+	return r.sliceLogReader.LoadEvents(ctx, tx, afterCounter, limit)
 }
 
-func TestStreamProjector_ReadsThroughTxWhenReaderCan(t *testing.T) {
+func TestStreamProjector_HandsReaderItsTx(t *testing.T) {
 	ctx := context.Background()
-	reader := &txSliceLogReader{sliceLogReader: &sliceLogReader{}}
+	reader := txWritingLogReader{&sliceLogReader{}}
 	reader.add(
 		gameEvent{OccurredAtMillis: 100, Player: "ana", Kind: "scored", Points: 3},
 		gameEvent{OccurredAtMillis: 200, Player: "ben", Kind: "scored", Points: 5},
 	)
 	projection := monotonic.NewInMemoryProjection[int]()
 
-	projector, err := monotonic.NewStreamProjector[scoreTx, gameEvent]("tx-reads", reader, scoreRouter(), projection, 0)
+	projector, err := monotonic.NewStreamProjector("tx-reads", reader, scoreRouter(), projection, 0)
 	if err != nil {
 		t.Fatalf("NewStreamProjector: %v", err)
 	}
@@ -45,9 +38,6 @@ func TestStreamProjector_ReadsThroughTxWhenReaderCan(t *testing.T) {
 
 	assertScore(t, projection, "ana", 3)
 	assertScore(t, projection, "ben", 5)
-	if reader.txLoads.Load() == 0 || reader.poolLoads.Load() != 0 {
-		t.Errorf("loads through tx = %d, outside it = %d; want every load through the projector's transaction", reader.txLoads.Load(), reader.poolLoads.Load())
-	}
 	if _, ok := projection.Get("reader-saw-tx"); !ok {
 		t.Error("the reader's write through tx was not committed, so it was not handed the projector's transaction")
 	}

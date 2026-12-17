@@ -26,14 +26,15 @@ type gameEventLogReader struct {
 	pool *pgxpool.Pool
 }
 
-func (s gameEventLogReader) LoadEvents(ctx context.Context, afterCounter int64, limit int) ([]gameEvent, error) {
+// LoadEvents reads through the projector's transaction, since game_events is in the same database as the projection; see EventLogReader.
+func (s gameEventLogReader) LoadEvents(ctx context.Context, tx pgx.Tx, afterCounter int64, limit int) ([]gameEvent, error) {
 	query := `SELECT occurred_at_ms, player, kind, points FROM game_events WHERE occurred_at_ms > $1 ORDER BY occurred_at_ms`
 	args := []any{afterCounter}
 	if limit > 0 {
 		query += ` LIMIT $2`
 		args = append(args, limit)
 	}
-	rows, err := s.pool.Query(ctx, query, args...)
+	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query game_events: %w", err)
 	}

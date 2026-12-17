@@ -13,28 +13,22 @@ type Counted interface {
 
 // EventLogReader is the read side of an event stream, which is everything a projector needs to consume it.
 // The stream does not have to be written by Monotonic: anything that can hand back events in counter order works, such as a plain table with an increasing integer column.
-type EventLogReader[E Counted] interface {
+type EventLogReader[Tx ModificationTx, E Counted] interface {
 	// LoadEvents returns events with counter > afterCounter in ascending counter order.
 	// afterCounter is BeforeFirstCounter (-1) for a projector that has applied nothing yet, so the query must not assume it is non-negative.
 	// Event order must match visibility order: if an event becomes visible after a subsequent event was already read, the newly visible event is permanently missed.
 	// Limit caps the number of returned events; 0 means no limit.
-	LoadEvents(ctx context.Context, afterCounter int64, limit int) ([]E, error)
-}
-
-// TxEventLogReader is optionally implemented by an EventLogReader that can read through the projector's modification transaction.
-// When a reader implements it, Update loads events with LoadEventsTx inside the transaction it already holds, instead of calling LoadEvents.
-//
-// Implement it when the reader and the ProjectorBackend take connections from the same pool.
-// Update holds one pooled connection for its transaction while it loads events, so a reader that takes a second connection from the same pool deadlocks
-// once as many projectors are updating at the same time as the pool has connections; DriveProjectors, with one goroutine per projector, readily gets there.
-// Reading through tx is only correct when tx is connected to the database the events live in.
-type TxEventLogReader[Tx ModificationTx, E Counted] interface {
-	// LoadEventsTx is LoadEvents run inside tx, with the same contract.
-	LoadEventsTx(ctx context.Context, tx Tx, afterCounter int64, limit int) ([]E, error)
+	//
+	// tx is the projector's modification transaction, already open and holding the projector's state lock.
+	// Read through it when it is connected to the database the events live in, and ignore it when the log lives elsewhere.
+	// Reading through a second connection from the pool tx came from can deadlock: Update holds tx's connection while it loads,
+	// so once as many projectors are updating at the same time as the pool has connections, each waits forever for another.
+	// DriveProjectors, with one goroutine per projector, readily gets there.
+	LoadEvents(ctx context.Context, tx Tx, afterCounter int64, limit int) ([]E, error)
 }
 
 // TxGlobalEventLoader is optionally implemented by a Store whose global stream can be read inside a ProjectorBackend's transactions.
-// When the store implements it for the backend's transaction type, NewProjector reads through the projector's transaction, which avoids the deadlock TxEventLogReader describes.
+// When the store implements it for the backend's transaction type, NewProjector reads through the projector's transaction, which avoids the deadlock EventLogReader describes.
 // This assumes the store and the backend are on the same database.
 type TxGlobalEventLoader[Tx ModificationTx] interface {
 	// LoadGlobalEventsTx is LoadGlobalEvents run inside tx.
@@ -108,8 +102,8 @@ type storeLogReader[Tx ModificationTx] struct {
 	dispatch *Dispatch[Tx]
 }
 
-// LoadEvents loads the dispatch's subscribed events from the store's global stream.
-func (s storeLogReader[Tx]) LoadEvents(ctx context.Context, afterCounter int64, limit int) ([]AggregateEvent, error) {
+// LoadEvents loads the dispatch's subscribed events from the store's global stream, outside the projector's transaction because the store cannot read inside it.
+func (s storeLogReader[Tx]) LoadEvents(ctx context.Context, _ Tx, afterCounter int64, limit int) ([]AggregateEvent, error) {
 	return s.store.LoadGlobalEvents(ctx, s.dispatch.EventFilters(), afterCounter, limit)
 }
 
@@ -118,21 +112,21 @@ func (s storeLogReader[Tx]) MaxCounter(ctx context.Context) (int64, error) {
 	return s.store.MaxGlobalCounter(ctx)
 }
 
-// txStoreLogReader is a storeLogReader that reads through the projector's transaction, for a store that shares transactions with the projector's backend.
+// txStoreLogReader is a storeLogReader for a store that can read inside the projector backend's transactions.
 type txStoreLogReader[Tx ModificationTx] struct {
 	storeLogReader[Tx]
 	loader TxGlobalEventLoader[Tx]
 }
 
-// LoadEventsTx loads the dispatch's subscribed events from the store's global stream inside tx.
-func (s txStoreLogReader[Tx]) LoadEventsTx(ctx context.Context, tx Tx, afterCounter int64, limit int) ([]AggregateEvent, error) {
+// LoadEvents loads the dispatch's subscribed events from the store's global stream inside tx.
+func (s txStoreLogReader[Tx]) LoadEvents(ctx context.Context, tx Tx, afterCounter int64, limit int) ([]AggregateEvent, error) {
 	return s.loader.LoadGlobalEventsTx(ctx, tx, s.dispatch.EventFilters(), afterCounter, limit)
 }
 
 var (
-	_ TxEventLogReader[*InMemoryProjectionTx[struct{}], AggregateEvent] = txStoreLogReader[*InMemoryProjectionTx[struct{}]]{}
-	_ Router[*InMemoryProjectionTx[struct{}], AggregateEvent]           = (*Dispatch[*InMemoryProjectionTx[struct{}]])(nil)
-	_ Router[*InMemoryProjectionTx[struct{}], AggregateEvent]           = (*FuncRouter[*InMemoryProjectionTx[struct{}], AggregateEvent])(nil)
-	_ EventLogReader[AggregateEvent]                                    = storeLogReader[*InMemoryProjectionTx[struct{}]]{}
-	_ HeadReader                                                        = storeLogReader[*InMemoryProjectionTx[struct{}]]{}
+	_ EventLogReader[*InMemoryProjectionTx[struct{}], AggregateEvent] = txStoreLogReader[*InMemoryProjectionTx[struct{}]]{}
+	_ Router[*InMemoryProjectionTx[struct{}], AggregateEvent]         = (*Dispatch[*InMemoryProjectionTx[struct{}]])(nil)
+	_ Router[*InMemoryProjectionTx[struct{}], AggregateEvent]         = (*FuncRouter[*InMemoryProjectionTx[struct{}], AggregateEvent])(nil)
+	_ EventLogReader[*InMemoryProjectionTx[struct{}], AggregateEvent] = storeLogReader[*InMemoryProjectionTx[struct{}]]{}
+	_ HeadReader                                                      = storeLogReader[*InMemoryProjectionTx[struct{}]]{}
 )
