@@ -33,7 +33,8 @@ func (s *sliceLogReader) add(events ...gameEvent) {
 	s.events = append(s.events, events...)
 }
 
-func (s *sliceLogReader) LoadEvents(_ context.Context, afterCounter int64, limit int) ([]gameEvent, error) {
+// LoadEvents ignores the projector's transaction, since the slice is not in the projection's store.
+func (s *sliceLogReader) LoadEvents(_ context.Context, _ scoreTx, afterCounter int64, limit int) ([]gameEvent, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []gameEvent

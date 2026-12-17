@@ -92,7 +92,7 @@ type StreamProjector[Tx ModificationTx, E Counted] struct {
 	// name identifies this projector in the backend's state store.
 	name string
 	// reader is the event stream the projector reads from.
-	reader EventLogReader[E]
+	reader EventLogReader[Tx, E]
 	// head reports the stream head for InitialCounterForward, nil when the reader cannot.
 	head HeadReader
 	// router applies each event to the projection.
@@ -137,12 +137,16 @@ func NewProjector[Tx ModificationTx](
 		return nil, fmt.Errorf("NewProjector: dispatch must be non-nil")
 	}
 
+	base := storeLogReader[Tx]{store: store, dispatch: dispatch}
+	var reader EventLogReader[Tx, AggregateEvent] = base
+	// Reading through the projector's transaction keeps Update to one pooled connection; see EventLogReader.
+	if loader, ok := store.(TxGlobalEventLoader[Tx]); ok {
+		reader = txStoreLogReader[Tx]{storeLogReader: base, loader: loader}
+	}
+
 	return NewStreamProjector(
 		name,
-		EventLogReader[AggregateEvent](storeLogReader[Tx]{
-			store:    store,
-			dispatch: dispatch,
-		}),
+		reader,
 		Router[Tx, AggregateEvent](dispatch),
 		backend,
 		updateBatchSize,
@@ -154,7 +158,7 @@ func NewProjector[Tx ModificationTx](
 // WithInitialCounterForward requires the reader to also implement HeadReader, and is rejected here otherwise.
 func NewStreamProjector[Tx ModificationTx, E Counted](
 	name string,
-	reader EventLogReader[E],
+	reader EventLogReader[Tx, E],
 	router Router[Tx, E],
 	backend ProjectorBackend[Tx],
 	updateBatchSize int,
@@ -276,8 +280,8 @@ func (p *StreamProjector[Tx, E]) update(ctx context.Context) (ProjectorUpdateRes
 }
 
 func (p *StreamProjector[Tx, E]) advance(ctx context.Context, tx Tx, snapshot ProjectorStateSnapshot) (ProjectorUpdateResult, error) {
-	// Get all events since lock snapshot global counter.
-	events, err := p.reader.LoadEvents(ctx, snapshot.GlobalCounter, p.updateBatchSize)
+	// Get all events since lock snapshot global counter, handing the reader the held transaction so it need not take a second connection.
+	events, err := p.reader.LoadEvents(ctx, tx, snapshot.GlobalCounter, p.updateBatchSize)
 	if err != nil {
 		return ProjectorUpdateResult{}, fmt.Errorf("load events: %w", err)
 	}

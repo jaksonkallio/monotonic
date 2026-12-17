@@ -296,7 +296,7 @@ stored, err := store.AppendNext(ctx,
 
 ## Projecting Foreign Event Logs
 
-The projector doesn't need a Monotonic `Store`. `NewStreamProjector` takes any `EventLogReader[E]`, so you can use Monotonic only for its projector capability. Useful for projecting over an arbitrary event log, such as a Postgres table.
+The projector doesn't need a Monotonic `Store`. `NewStreamProjector` takes any `EventLogReader[Tx, E]`, so you can use Monotonic only for its projector capability. Useful for projecting over an arbitrary event log, such as a Postgres table.
 
 ```go
 // Your own event type. The only requirement is a cursor: non-negative, unique, and increasing in the order events are returned.
@@ -308,9 +308,10 @@ type GameEvent struct {
 
 func (e GameEvent) ProjectorCounter() int64 { return e.OccurredAtMillis }
 
-// GameEventLogReader implements m.EventLogReader[GameEvent].
-func (s GameEventLogReader) LoadEvents(ctx context.Context, afterCounter int64, limit int) ([]GameEvent, error) {
-	// SELECT ... FROM game_events WHERE occurred_at_ms > $1 ORDER BY occurred_at_ms LIMIT $2
+// GameEventLogReader implements m.EventLogReader[pgx.Tx, GameEvent].
+// tx is the projector's transaction; game_events is in the same database, so read through it.
+func (s GameEventLogReader) LoadEvents(ctx context.Context, tx pgx.Tx, afterCounter int64, limit int) ([]GameEvent, error) {
+	// tx.Query(ctx, `SELECT ... FROM game_events WHERE occurred_at_ms > $1 ORDER BY occurred_at_ms LIMIT $2`, afterCounter, limit)
 }
 
 // Router is what "handles" log events into projection changes.
@@ -326,6 +327,8 @@ projector, err := m.NewStreamProjector("player-scores", GameEventLogReader{pool}
 ```
 
 Everything else works the same way: `Drain`, `Drive`, `RequestTruncate` to rebuild, and Prometheus metrics. A reader over a foreign log must keep the same visibility rule as a Monotonic store (see above): once an event with counter `N` can be read, no event with a lower counter may appear later. If an event with a lower counter did appear later, it would be permanently skipped by the projector unless it is truncated and replayed from scratch.
+
+`LoadEvents` is handed the projector's open transaction. If your log is in the same database as your projection, read through `tx` like the example does. `Update` holds a connection for that transaction while it loads events, so a reader that takes a second connection from the same pool can deadlock once as many projectors are updating as the pool has connections. If your log lives somewhere else, such as Kafka, ignore `tx`. `NewProjector` reads through the transaction automatically with the Postgres store and projector backend, which assumes they're on the same database.
 
 Counters can start at 0 or 1, so a zero-based log like a Kafka partition needs no translation. A new projector starts at `BeforeFirstCounter` (-1), and its stored counter is always the last counter it applied, in the log's own numbering. If the reader implements `HeadReader` for `WithInitialCounterForward`, an empty zero-based log must report `BeforeFirstCounter` as its head rather than 0, or the first event will be skipped.
 
