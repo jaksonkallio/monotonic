@@ -368,43 +368,35 @@ func execInsertBatch(ctx context.Context, tx pgx.Tx, batch *pgx.Batch, events []
 // aggKey identifies one aggregate's history in the events table.
 type aggKey struct{ typ, id string }
 
-// currentMaxCounters returns the current maximum counter of each distinct aggregate in keys, with 0 for one that has no events, in a single query.
-// The lateral subquery lets each MAX be answered from the end of idx_events_aggregate rather than by scanning the aggregate's history.
+// currentMaxCounters returns the current maximum counter of each distinct aggregate in keys, with 0 for one that has no events.
+// The lookups go in one pgx.Batch, so they cost one round trip however many aggregates there are; AppendNextTx runs this while holding the global ordering lock.
 func currentMaxCounters(ctx context.Context, tx pgx.Tx, keys []aggKey) (map[aggKey]int64, error) {
-	counters := make(map[aggKey]int64, len(keys))
-	var types, ids []string
+	var distinct []aggKey
+	seen := make(map[aggKey]bool, len(keys))
 	for _, k := range keys {
-		if _, ok := counters[k]; ok {
-			continue
+		if !seen[k] {
+			seen[k] = true
+			distinct = append(distinct, k)
 		}
-		counters[k] = 0
-		types = append(types, k.typ)
-		ids = append(ids, k.id)
 	}
 
-	rows, err := tx.Query(ctx, `
-		SELECT k.aggregate_type, k.aggregate_id, COALESCE(m.max_counter, 0)
-		FROM unnest($1::text[], $2::text[]) AS k(aggregate_type, aggregate_id)
-		CROSS JOIN LATERAL (
-			SELECT MAX(e.counter) AS max_counter
-			FROM events e
-			WHERE e.aggregate_type = k.aggregate_type AND e.aggregate_id = k.aggregate_id
-		) m`,
-		types, ids,
-	)
-	if err != nil {
-		return nil, err
+	batch := &pgx.Batch{}
+	for _, k := range distinct {
+		batch.Queue(`SELECT COALESCE(MAX(counter), 0) FROM events WHERE aggregate_type = $1 AND aggregate_id = $2`, k.typ, k.id)
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var k aggKey
+	results := tx.SendBatch(ctx, batch)
+	// The transaction cannot be used again until the batch is closed.
+	defer results.Close()
+
+	counters := make(map[aggKey]int64, len(distinct))
+	for _, k := range distinct {
 		var maxCounter int64
-		if err := rows.Scan(&k.typ, &k.id, &maxCounter); err != nil {
+		if err := results.QueryRow().Scan(&maxCounter); err != nil {
 			return nil, err
 		}
 		counters[k] = maxCounter
 	}
-	return counters, rows.Err()
+	return counters, results.Close()
 }
 
 // storedPayload converts a payload read from the events table, keeping a NULL payload as nil.
