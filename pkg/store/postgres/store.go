@@ -262,17 +262,10 @@ func (s *Store) LoadGlobalEvents(ctx context.Context, filters []monotonic.EventF
 }
 
 // LoadGlobalEventsTx is LoadGlobalEvents run inside tx, which must be connected to this store's database.
-// NewProjector uses it, through the projector's own transaction, when SharesTransactionsWith reports the backend shares this store's pool.
+// NewProjector uses it with a Postgres ProjectorBackend, reading through the projector's own transaction so an Update never needs a second pooled connection.
+// That assumes the store and the projector backend are on the same database.
 func (s *Store) LoadGlobalEventsTx(ctx context.Context, tx pgx.Tx, filters []monotonic.EventFilter, afterGlobalCounter int64, limit int) ([]monotonic.AggregateEvent, error) {
 	return loadGlobalEvents(ctx, tx, filters, afterGlobalCounter, limit)
-}
-
-// SharesTransactionsWith reports whether backend is a ProjectorBackend on this store's connection pool.
-// Sharing a pool guarantees the same database, so its transactions can read the events table; and it is exactly when reading outside the projector's transaction can exhaust the pool.
-// Separate pools report false even if they reach the same database, which is safe: the projector's connection and the read's connection then come from different pools.
-func (s *Store) SharesTransactionsWith(backend any) bool {
-	b, ok := backend.(*ProjectorBackend)
-	return ok && b.pool == s.pool
 }
 
 // querier is what loadGlobalEvents needs, satisfied by both *pgxpool.Pool and pgx.Tx.

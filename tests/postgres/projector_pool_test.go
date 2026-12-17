@@ -75,9 +75,6 @@ func TestProjector_SharedPoolDoesNotDeadlock(t *testing.T) {
 	pool := newCappedPool(t, 2)
 	store := pgstore.New(pool)
 	backend := pgstore.NewProjectorBackend(pool)
-	if !store.SharesTransactionsWith(backend) {
-		t.Fatal("store and backend on one pool should share transactions")
-	}
 
 	const events = 10
 	for c := int64(1); c <= events; c++ {
@@ -87,48 +84,6 @@ func TestProjector_SharedPoolDoesNotDeadlock(t *testing.T) {
 	for i, n := range runConcurrentProjectors(t, store, backend, 8, events) {
 		if n != events {
 			t.Errorf("projector %d applied %d events, want %d", i, n, events)
-		}
-	}
-}
-
-// TestProjector_SeparatePoolsReadOutsideTx covers the other path: a store and backend on separate pools do not share transactions,
-// so events are read through the store's own pool, which cannot starve the backend's.
-// Each pool has a single connection, so any overlap between the two would deadlock.
-func TestProjector_SeparatePoolsReadOutsideTx(t *testing.T) {
-	resetProjectorState(t)
-	store := pgstore.New(newCappedPool(t, 1))
-	backend := pgstore.NewProjectorBackend(newCappedPool(t, 1))
-	if store.SharesTransactionsWith(backend) {
-		t.Fatal("store and backend on separate pools should not share transactions")
-	}
-
-	const events = 5
-	for c := int64(1); c <= events; c++ {
-		appendTestEvent(t, store, "a", c, "did")
-	}
-
-	for i, n := range runConcurrentProjectors(t, store, backend, 4, events) {
-		if n != events {
-			t.Errorf("projector %d applied %d events, want %d", i, n, events)
-		}
-	}
-}
-
-func TestStore_SharesTransactionsWith(t *testing.T) {
-	store := pgstore.New(sharedPool)
-	cases := []struct {
-		name    string
-		backend any
-		want    bool
-	}{
-		{"same pool", pgstore.NewProjectorBackend(sharedPool), true},
-		{"different pool on the same database", pgstore.NewProjectorBackend(newCappedPool(t, 1)), false},
-		{"non-Postgres backend", monotonic.NewInMemoryProjection[int](), false},
-		{"nil", nil, false},
-	}
-	for _, c := range cases {
-		if got := store.SharesTransactionsWith(c.backend); got != c.want {
-			t.Errorf("%s: SharesTransactionsWith = %v, want %v", c.name, got, c.want)
 		}
 	}
 }

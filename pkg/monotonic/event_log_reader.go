@@ -34,12 +34,9 @@ type TxEventLogReader[Tx ModificationTx, E Counted] interface {
 }
 
 // TxGlobalEventLoader is optionally implemented by a Store whose global stream can be read inside a ProjectorBackend's transactions.
-// NewProjector reads through the projector's transaction when the store implements it and SharesTransactionsWith reports true for the projector's backend,
-// which avoids the deadlock TxEventLogReader describes.
+// When the store implements it for the backend's transaction type, NewProjector reads through the projector's transaction, which avoids the deadlock TxEventLogReader describes.
+// This assumes the store and the backend are on the same database.
 type TxGlobalEventLoader[Tx ModificationTx] interface {
-	// SharesTransactionsWith reports whether backend's transactions are guaranteed to be connected to this store's database, for example because they share a connection pool.
-	// It must return false when that cannot be known, since reading through a transaction on another database would read the wrong events table or none.
-	SharesTransactionsWith(backend any) bool
 	// LoadGlobalEventsTx is LoadGlobalEvents run inside tx.
 	LoadGlobalEventsTx(ctx context.Context, tx Tx, filters []EventFilter, afterGlobalCounter int64, limit int) ([]AggregateEvent, error)
 }

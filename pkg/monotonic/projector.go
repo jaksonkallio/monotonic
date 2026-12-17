@@ -142,7 +142,7 @@ func NewProjector[Tx ModificationTx](
 	base := storeLogReader[Tx]{store: store, dispatch: dispatch}
 	var reader EventLogReader[AggregateEvent] = base
 	// Reading through the projector's transaction keeps Update to one pooled connection when the store and backend share a pool; see TxEventLogReader.
-	if loader, ok := store.(TxGlobalEventLoader[Tx]); ok && loader.SharesTransactionsWith(backend) {
+	if loader, ok := store.(TxGlobalEventLoader[Tx]); ok {
 		reader = txStoreLogReader[Tx]{storeLogReader: base, loader: loader}
 	}
 
