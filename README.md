@@ -264,6 +264,7 @@ func applyAccountClosed(ctx context.Context, tx *m.InMemoryProjectionTx[AccountS
 
 You can implement your own store as long as the store is capable of enforcing:
 - Per-aggregate atomic read-then-insert of dense counters.
+- Assigning the next per-aggregate counter itself for `AppendNext`, without ever handing two writers the same counter.
 - Committing global counter values in an order that matches visibility order of the global counters. That is, once a reader can see counter N, nothing below N may become visible later.
 - Global counters are strictly increasing (gaps are okay for global counters).
 
@@ -282,7 +283,18 @@ Without this, the failure case example would be:
 6. Tx A commits
 7. Event log readers permanently skipped event with global counter 100, never having been read.
 
-## Projecting Event Logs Monotonic Didn't Write
+## Appending Without an Aggregate
+
+If you don't have any invariants to enforce and just want to use Monotonic as an append-only log store, that's possible by directly calling `AppendNext` (or `AppendNextTx` with Postgres store implementation) on the `Store`. This avoids the hydration step at the cost of invariant enforcement and optimistic concurrency controls. `AppendNext` batches are atomic and can span several aggregates. The events are ordinary Monotonic events.
+
+```go
+stored, err := store.AppendNext(ctx,
+	m.PendingEvent{AggregateType: "match", AggregateID: "m1", Event: m.NewEvent("scored", Scored{Player: "ana", Points: 3})},
+	m.PendingEvent{AggregateType: "match", AggregateID: "m2", Event: m.NewEvent("scored", Scored{Player: "ben", Points: 5})},
+)
+```
+
+## Projecting Foreign Event Logs
 
 The projector doesn't need a Monotonic `Store`. `NewStreamProjector` takes any `EventLogReader[E]`, so you can use Monotonic only for its projector capability. Useful for projecting over an arbitrary event log, such as a Postgres table.
 

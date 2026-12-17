@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -94,20 +95,13 @@ func (s *Store) Append(ctx context.Context, events ...monotonic.AggregateEvent) 
 	}
 	defer tx.Rollback(ctx)
 
-	type aggKey struct{ typ, id string }
-	currentCounters := make(map[aggKey]int64)
-
-	// Load each distinct aggregate's current max counter once.
-	for _, ae := range events {
-		key := aggKey{ae.AggregateType, ae.AggregateID}
-		if _, ok := currentCounters[key]; ok {
-			continue
-		}
-		maxCounter, err := currentMaxCounter(ctx, tx, ae.AggregateType, ae.AggregateID)
-		if err != nil {
-			return fmt.Errorf("get current counter: %w", err)
-		}
-		currentCounters[key] = maxCounter
+	keys := make([]aggKey, len(events))
+	for i, ae := range events {
+		keys[i] = aggKey{ae.AggregateType, ae.AggregateID}
+	}
+	currentCounters, err := currentMaxCounters(ctx, tx, keys)
+	if err != nil {
+		return fmt.Errorf("get current counters: %w", err)
 	}
 
 	// Validate all event counters are sequential before inserting.
@@ -129,28 +123,129 @@ func (s *Store) Append(ctx context.Context, events ...monotonic.AggregateEvent) 
 		return fmt.Errorf("acquire global order lock: %w", err)
 	}
 
+	// One round trip for all inserts, since they run while holding the global ordering lock.
+	// Append returns nothing to its caller, so the inserts return nothing either, rather than sending every payload back while other writers wait.
+	batch := &pgx.Batch{}
 	for _, ae := range events {
-		_, err := tx.Exec(ctx,
-			`INSERT INTO events (aggregate_type, aggregate_id, counter, event_type, payload, accepted_at)
-			 VALUES ($1, $2, $3, $4, $5, $6)`,
+		batch.Queue(insertEventSQL,
 			ae.AggregateType, ae.AggregateID,
 			ae.Event.Counter, ae.Event.Type,
 			payloadBytes(ae.Event.Payload), ae.Event.AcceptedAt,
 		)
-		if err != nil {
-			var pgErr *pgconn.PgError
-			// 23505 is UNIQUE constraint violation; rare given pre-validation, but possible under concurrent transactions.
-			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-				return fmt.Errorf(
-					"%w for %s/%s counter %d (concurrent write detected)",
-					monotonic.ErrCounterConflict, ae.AggregateType, ae.AggregateID, ae.Event.Counter,
-				)
-			}
-			return fmt.Errorf("insert event: %w", err)
-		}
+	}
+	if err := execInsertBatch(ctx, tx, batch, events, nil, "concurrent write detected"); err != nil {
+		return err
 	}
 
 	return tx.Commit(ctx)
+}
+
+// ErrNotReadCommitted is returned by AppendNextTx when the transaction it is given is not at READ COMMITTED isolation.
+var ErrNotReadCommitted = errors.New("transaction isolation must be READ COMMITTED")
+
+// AppendNext appends events in a transaction of its own, assigning each the next counter for its aggregate; see AppendNextTx.
+func (s *Store) AppendNext(ctx context.Context, pending ...monotonic.PendingEvent) ([]monotonic.AggregateEvent, error) {
+	if len(pending) == 0 {
+		return nil, nil
+	}
+
+	// Pinned explicitly so AppendNext does not depend on how the pool's default isolation is configured.
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return nil, fmt.Errorf("begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	events, err := s.AppendNextTx(ctx, tx, pending...)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit: %w", err)
+	}
+	return events, nil
+}
+
+// AppendNextTx is AppendNext inside a transaction the caller owns, so events can be appended atomically with the caller's own writes in the same database.
+// The events exist only once the caller commits: a rollback discards them, and projectors cannot see them before then.
+//
+// It cannot conflict with another writer because it reads each aggregate's current counter only after taking the global ordering lock that every Append and AppendNext holds until commit.
+// That depends on READ COMMITTED isolation, where each statement sees everything committed before it started, so the counter read includes the previous lock holder's writes.
+// Under REPEATABLE READ or SERIALIZABLE the snapshot could predate the lock, so tx must be READ COMMITTED or AppendNextTx returns ErrNotReadCommitted without appending anything.
+//
+// The lock is held until tx ends and blocks every other writer to the store, so call AppendNextTx as the last statement before committing.
+// Taking row locks after it also risks deadlocking with a transaction that took those rows first and is waiting for the global lock.
+// If it returns any other error the transaction is aborted, and the caller must roll it back.
+func (s *Store) AppendNextTx(ctx context.Context, tx pgx.Tx, pending ...monotonic.PendingEvent) ([]monotonic.AggregateEvent, error) {
+	if len(pending) == 0 {
+		return nil, nil
+	}
+
+	// Checked before taking the lock, so this round trip does not lengthen the time other writers wait.
+	var isolation string
+	if err := tx.QueryRow(ctx, `SELECT current_setting('transaction_isolation')`).Scan(&isolation); err != nil {
+		return nil, fmt.Errorf("read transaction isolation: %w", err)
+	}
+	if isolation != "read committed" {
+		return nil, fmt.Errorf("%w, got %s", ErrNotReadCommitted, strings.ToUpper(isolation))
+	}
+
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, globalOrderLockClass, globalOrderLockKey); err != nil {
+		return nil, fmt.Errorf("acquire global order lock: %w", err)
+	}
+
+	// One round trip for every aggregate's counter, since this runs while holding the global ordering lock.
+	keys := make([]aggKey, len(pending))
+	for i, pe := range pending {
+		keys[i] = aggKey{pe.AggregateType, pe.AggregateID}
+	}
+	lastCounters, err := currentMaxCounters(ctx, tx, keys)
+	if err != nil {
+		return nil, fmt.Errorf("get current counters: %w", err)
+	}
+
+	acceptedAt := time.Now()
+	events := make([]monotonic.AggregateEvent, len(pending))
+	for i, pe := range pending {
+		// lastCounters advances as counters are assigned, so events for the same aggregate get consecutive counters in the order given.
+		lastCounters[keys[i]]++
+		next := lastCounters[keys[i]]
+
+		events[i] = monotonic.AggregateEvent{
+			AggregateType: pe.AggregateType,
+			AggregateID:   pe.AggregateID,
+			Event: monotonic.AcceptedEvent{
+				Event:      pe.Event,
+				AcceptedAt: acceptedAt,
+				Counter:    next,
+			},
+		}
+	}
+
+	// One round trip for all inserts, since they run while holding the global ordering lock.
+	// Batch results come back in queue order, so each row's global counter lands on the event that produced it.
+	batch := &pgx.Batch{}
+	for _, ae := range events {
+		batch.Queue(insertEventReturningSQL,
+			ae.AggregateType, ae.AggregateID,
+			ae.Event.Counter, ae.Event.Type,
+			payloadBytes(ae.Event.Payload), ae.Event.AcceptedAt,
+		)
+	}
+	// A unique violation is only reachable if something writes to events without holding the global ordering lock.
+	// The payload is read back too, because JSONB normalizes it (whitespace, key order, duplicate keys) and the returned event must match what later reads see.
+	if err := execInsertBatch(ctx, tx, batch, events, func(i int, row pgx.Row) error {
+		var payload []byte
+		if err := row.Scan(&events[i].Event.GlobalCounter, &payload, &events[i].Event.AcceptedAt); err != nil {
+			return err
+		}
+		events[i].Event.Payload = storedPayload(payload)
+		return nil
+	}, "events written without the global ordering lock?"); err != nil {
+		return nil, err
+	}
+
+	return events, nil
 }
 
 // MaxGlobalCounter returns the global counter of the most recently appended event, or 0 if the table is empty.
@@ -230,14 +325,86 @@ func (s *Store) LoadGlobalEvents(ctx context.Context, filters []monotonic.EventF
 	return result, rows.Err()
 }
 
-// currentMaxCounter returns the current maximum counter for an aggregate, or 0 if none exist.
-func currentMaxCounter(ctx context.Context, tx pgx.Tx, aggregateType, aggregateID string) (int64, error) {
-	var maxCounter int64
-	err := tx.QueryRow(ctx,
-		`SELECT COALESCE(MAX(counter), 0) FROM events WHERE aggregate_type = $1 AND aggregate_id = $2`,
-		aggregateType, aggregateID,
-	).Scan(&maxCounter)
-	return maxCounter, err
+// insertEventSQL inserts one event.
+const insertEventSQL = `INSERT INTO events (aggregate_type, aggregate_id, counter, event_type, payload, accepted_at)
+	VALUES ($1, $2, $3, $4, $5, $6)`
+
+// insertEventReturningSQL inserts one event and returns what the database assigned or stored for it.
+const insertEventReturningSQL = insertEventSQL + `
+	RETURNING global_counter, payload, accepted_at`
+
+// execInsertBatch sends a batch of insert statements, one per event in the same order.
+// With a scan function, the statements must be insertEventReturningSQL and each result row is passed to scan; with nil, they must be insertEventSQL.
+// A unique violation becomes ErrCounterConflict naming the event that caused it, with conflictHint saying how it could have happened.
+func execInsertBatch(ctx context.Context, tx pgx.Tx, batch *pgx.Batch, events []monotonic.AggregateEvent, scan func(i int, row pgx.Row) error, conflictHint string) error {
+	results := tx.SendBatch(ctx, batch)
+	for i, ae := range events {
+		var err error
+		if scan == nil {
+			_, err = results.Exec()
+		} else {
+			err = scan(i, results.QueryRow())
+		}
+		if err != nil {
+			// Close only to release the connection; err is what the caller needs, and Close would repeat it.
+			_ = results.Close()
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+				return fmt.Errorf(
+					"%w for %s/%s counter %d (%s)",
+					monotonic.ErrCounterConflict, ae.AggregateType, ae.AggregateID, ae.Event.Counter, conflictHint,
+				)
+			}
+			return fmt.Errorf("insert event: %w", err)
+		}
+	}
+	// The transaction cannot be used again until the batch is closed.
+	if err := results.Close(); err != nil {
+		return fmt.Errorf("insert events: %w", err)
+	}
+	return nil
+}
+
+// aggKey identifies one aggregate's history in the events table.
+type aggKey struct{ typ, id string }
+
+// currentMaxCounters returns the current maximum counter of each distinct aggregate in keys, with 0 for one that has no events.
+// The lookups go in one pgx.Batch, so they cost one round trip however many aggregates there are; AppendNextTx runs this while holding the global ordering lock.
+func currentMaxCounters(ctx context.Context, tx pgx.Tx, keys []aggKey) (map[aggKey]int64, error) {
+	var distinct []aggKey
+	seen := make(map[aggKey]bool, len(keys))
+	for _, k := range keys {
+		if !seen[k] {
+			seen[k] = true
+			distinct = append(distinct, k)
+		}
+	}
+
+	batch := &pgx.Batch{}
+	for _, k := range distinct {
+		batch.Queue(`SELECT COALESCE(MAX(counter), 0) FROM events WHERE aggregate_type = $1 AND aggregate_id = $2`, k.typ, k.id)
+	}
+	results := tx.SendBatch(ctx, batch)
+	// The transaction cannot be used again until the batch is closed.
+	defer results.Close()
+
+	counters := make(map[aggKey]int64, len(distinct))
+	for _, k := range distinct {
+		var maxCounter int64
+		if err := results.QueryRow().Scan(&maxCounter); err != nil {
+			return nil, err
+		}
+		counters[k] = maxCounter
+	}
+	return counters, results.Close()
+}
+
+// storedPayload converts a payload read from the events table, keeping a NULL payload as nil.
+func storedPayload(p []byte) json.RawMessage {
+	if p == nil {
+		return nil
+	}
+	return json.RawMessage(p)
 }
 
 // payloadBytes returns nil for empty/null payloads, otherwise the raw bytes.
