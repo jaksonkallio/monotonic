@@ -189,10 +189,10 @@ func TestNewSensibleDefaultRetry(t *testing.T) {
 		t.Errorf("expected 0 delay for attempt 0, got %v", d)
 	}
 
-	// Second attempt should be 100ms base
+	// Second attempt is the 100ms base, jittered into its upper half.
 	d = retry.Backoff(1)
-	if d != 100*time.Millisecond {
-		t.Errorf("expected 100ms for attempt 1, got %v", d)
+	if d < 50*time.Millisecond || d > 100*time.Millisecond {
+		t.Errorf("expected 50ms-100ms for attempt 1, got %v", d)
 	}
 }
 
@@ -387,5 +387,65 @@ func TestRetryWaitForNextAttemptIndefinitely_ZeroDelayChecksContext(t *testing.T
 	cancel()
 	if err := r.WaitForNextAttemptIndefinitely(ctx, 1); !errors.Is(err, context.Canceled) {
 		t.Errorf("zero delay on a cancelled context = %v, want context.Canceled", err)
+	}
+}
+
+func TestWithJitter_StaysWithinUpperHalf(t *testing.T) {
+	backoff := WithJitter(ExponentialBackoff(10 * time.Millisecond))
+
+	for attempt := 1; attempt <= 8; attempt++ {
+		full := ExponentialBackoff(10 * time.Millisecond)(attempt)
+		for range 200 {
+			got := backoff(attempt)
+			if got < full-full/2 || got > full {
+				t.Fatalf("attempt %d: jittered wait %v outside [%v, %v]", attempt, got, full-full/2, full)
+			}
+		}
+	}
+}
+
+func TestWithJitter_Varies(t *testing.T) {
+	backoff := WithJitter(ConstantBackoff(100 * time.Millisecond))
+
+	// 100 draws from a 50ms-wide range all landing on the same nanosecond would mean no jitter is being applied.
+	first := backoff(1)
+	for range 100 {
+		if backoff(1) != first {
+			return
+		}
+	}
+	t.Errorf("100 jittered waits were all %v, want them spread out", first)
+}
+
+func TestWithJitter_NonPositivePassesThrough(t *testing.T) {
+	// ExponentialBackoff returns 0 for the first attempt so it runs immediately, and jitter must not delay it.
+	if got := WithJitter(ExponentialBackoff(10 * time.Millisecond))(0); got != 0 {
+		t.Errorf("first attempt wait = %v, want 0", got)
+	}
+	if got := WithJitter(ConstantBackoff(-time.Second))(1); got != -time.Second {
+		t.Errorf("negative wait = %v, want it unchanged", got)
+	}
+	// One nanosecond has no room to jitter, and must not panic in the random draw.
+	if got := WithJitter(ConstantBackoff(time.Nanosecond))(1); got != time.Nanosecond {
+		t.Errorf("1ns wait = %v, want 1ns", got)
+	}
+}
+
+func TestDefaultBackoffsAreJittered(t *testing.T) {
+	for name, retry := range map[string]*Retry{
+		"NewSensibleDefaultRetry":  NewSensibleDefaultRetry(),
+		"DefaultDriveErrorBackoff": DefaultDriveErrorBackoff(),
+	} {
+		first := retry.Backoff(3)
+		varied := false
+		for range 100 {
+			if retry.Backoff(3) != first {
+				varied = true
+				break
+			}
+		}
+		if !varied {
+			t.Errorf("%s: backoff returned %v every time, want jitter", name, first)
+		}
 	}
 }

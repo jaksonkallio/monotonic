@@ -374,9 +374,10 @@ func (p *StreamProjector[Tx, E]) Drain(ctx context.Context) error {
 }
 
 // DefaultDriveErrorBackoff is the error backoff Drive uses when the caller supplies none.
-// It plateaus at roughly a minute between retries, which keeps a projector that is broken for a long time from dominating the logs while still recovering promptly once the cause clears.
+// It plateaus at between roughly 25 and 50 seconds between retries, which keeps a projector that is broken for a long time from dominating the logs while still recovering promptly once the cause clears.
+// It is jittered so that projectors failing on a shared cause, such as a database outage, do not all retry at the same moment.
 func DefaultDriveErrorBackoff() *Retry {
-	return NewRetry(10, ExponentialBackoff(100*time.Millisecond))
+	return NewRetry(10, WithJitter(ExponentialBackoff(100*time.Millisecond)))
 }
 
 // Drive drives Update in a loop, sleeping pollInterval between catch-up polls, and keeps going until ctx ends.
@@ -384,7 +385,7 @@ func DefaultDriveErrorBackoff() *Retry {
 //
 // Consecutive failures back off using errorBackoff, and a single success resets that.
 // Pass nil for DefaultDriveErrorBackoff.
-// Waiting goes through Retry.WaitForNextAttemptIndefinitely, so the backoff's MaxAttempts bounds how far the wait grows rather than how many attempts are allowed; see Retry.PlateauedBackoff.
+// Each wait is Retry.PlateauedBackoff, so the backoff's MaxAttempts bounds how far the wait grows rather than how many attempts are allowed.
 // A BackoffFn returning zero means retry immediately, matching the BackoffFn contract, so pairing one with Drive gives a busy loop on a persistent error.
 func (p *StreamProjector[Tx, E]) Drive(ctx context.Context, pollInterval time.Duration, errorBackoff *Retry) error {
 	if errorBackoff == nil || errorBackoff.Backoff == nil {
@@ -403,16 +404,18 @@ func (p *StreamProjector[Tx, E]) Drive(ctx context.Context, pollInterval time.Du
 			}
 
 			consecutiveFailures++
+			// Computed once and used for both the log and the wait, because a jittered backoff returns a different value on every call.
+			retryIn := errorBackoff.PlateauedBackoff(consecutiveFailures)
 			slog.Error(
 				"projector update failed",
 				"projector", p.name,
 				"consecutive_failures", consecutiveFailures,
-				"retry_in", errorBackoff.PlateauedBackoff(consecutiveFailures),
+				"retry_in", retryIn,
 				"err", err,
 			)
 
-			// Indefinitely, so the only thing this reports is the context ending.
-			if waitErr := errorBackoff.WaitForNextAttemptIndefinitely(ctx, consecutiveFailures); waitErr != nil {
+			// This waits without an attempt limit, so the only thing it reports is the context ending.
+			if waitErr := wait(ctx, retryIn); waitErr != nil {
 				return fmt.Errorf("wait for next attempt: %w", waitErr)
 			}
 
