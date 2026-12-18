@@ -262,8 +262,8 @@ func (s *Store) LoadGlobalEvents(ctx context.Context, filters []monotonic.EventF
 }
 
 // LoadGlobalEventsTx is LoadGlobalEvents run inside tx, which must be connected to this store's database.
-// NewProjector uses it with a Postgres ProjectorBackend, reading through the projector's own transaction so an Update never needs a second pooled connection.
-// That assumes the store and the projector backend are on the same database.
+// NewProjector uses it with a Postgres ProjectionStore, reading through the projector's own transaction so an Update never needs a second pooled connection.
+// That assumes the store and the projector projection store are on the same database.
 func (s *Store) LoadGlobalEventsTx(ctx context.Context, tx pgx.Tx, filters []monotonic.EventFilter, afterGlobalCounter int64, limit int) ([]monotonic.AggregateEvent, error) {
 	return loadGlobalEvents(ctx, tx, filters, afterGlobalCounter, limit)
 }

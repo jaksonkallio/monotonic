@@ -5,15 +5,15 @@ import (
 )
 
 // Counted is what a projector needs to know about an event.
-// The counter is the projector's resume cursor, so it must be non-negative, unique within the stream, and strictly increasing in the order LoadEvents returns events.
+// The counter is the projector's resume cursor, so it must be non-negative, unique within the log, and strictly increasing in the order LoadEvents returns events.
 // Counters may start at 0 or 1; a new projector starts at BeforeFirstCounter, below both.
 type Counted interface {
 	ProjectorCounter() int64
 }
 
-// EventLogReader is the read side of an event stream, which is everything a projector needs to consume it.
-// The stream does not have to be written by Monotonic: anything that can hand back events in counter order works, such as a plain table with an increasing integer column.
-type EventLogReader[Tx ModificationTx, E Counted] interface {
+// EventLogReader is the read side of an event log, which is everything a projector needs to consume it.
+// The log does not have to be written by Monotonic: anything that can hand back events in counter order works, such as a plain table with an increasing integer column.
+type EventLogReader[Tx ProjectionTx, E Counted] interface {
 	// LoadEvents returns events with counter > afterCounter in ascending counter order.
 	// afterCounter is BeforeFirstCounter (-1) for a projector that has applied nothing yet, so the query must not assume it is non-negative.
 	// Event order must match visibility order: if an event becomes visible after a subsequent event was already read, the newly visible event is permanently missed.
@@ -27,25 +27,25 @@ type EventLogReader[Tx ModificationTx, E Counted] interface {
 	LoadEvents(ctx context.Context, tx Tx, afterCounter int64, limit int) ([]E, error)
 }
 
-// TxGlobalEventLoader is optionally implemented by a GlobalLog whose stream can be read inside a ProjectorBackend's transactions.
-// When the store implements it for the backend's transaction type, NewProjector reads through the projector's transaction, which avoids the deadlock EventLogReader describes.
-// This assumes the store and the backend are on the same database.
-type TxGlobalEventLoader[Tx ModificationTx] interface {
+// TxGlobalEventLoader is optionally implemented by a GlobalLog that can be read inside a ProjectionStore's transactions.
+// When the store implements it for the projection store's transaction type, NewProjector reads through the projector's transaction, which avoids the deadlock EventLogReader describes.
+// This assumes the store and the projection store are on the same database.
+type TxGlobalEventLoader[Tx ProjectionTx] interface {
 	// LoadGlobalEventsTx is LoadGlobalEvents run inside tx.
 	LoadGlobalEventsTx(ctx context.Context, tx Tx, filters []EventFilter, afterGlobalCounter int64, limit int) ([]AggregateEvent, error)
 }
 
 // HeadReader is optionally implemented by an EventLogReader that can report the counter of its newest event.
-// It is needed only by projectors configured with WithInitialCounterForward; NewStreamProjector rejects that option for a reader that does not implement it.
+// It is needed only by projectors configured with WithInitialCounterForward; NewLogProjector rejects that option for a reader that does not implement it.
 type HeadReader interface {
-	// MaxCounter returns the counter of the newest event in the stream.
-	// For an empty stream it returns BeforeFirstCounter, or any value below the stream's first counter: a log whose counters start at 1 may return 0, but a zero-based log must return BeforeFirstCounter, or its first event would be skipped.
+	// MaxCounter returns the counter of the newest event in the log.
+	// For an empty log it returns BeforeFirstCounter, or any value below the log's first counter: a log whose counters start at 1 may return 0, but a zero-based log must return BeforeFirstCounter, or its first event would be skipped.
 	MaxCounter(ctx context.Context) (int64, error)
 }
 
-// Router applies events of type E to a projection inside the backend's modification transaction Tx.
+// Router applies events of type E to a projection inside the projection store's transaction Tx.
 // *Dispatch[Tx] is the Router for Monotonic aggregate events; FuncRouter adapts plain functions for any other event type.
-type Router[Tx ModificationTx, E any] interface {
+type Router[Tx ProjectionTx, E any] interface {
 	// Apply applies one event.
 	// Returning an error rolls back the whole batch.
 	Apply(ctx context.Context, tx Tx, event E) error
@@ -55,14 +55,14 @@ type Router[Tx ModificationTx, E any] interface {
 	HasTruncateHandler() bool
 }
 
-// FuncRouter is a Router built from a single apply function, for event streams that need no per-type routing table.
-type FuncRouter[Tx ModificationTx, E any] struct {
+// FuncRouter is a Router built from a single apply function, for event logs that need no per-type routing table.
+type FuncRouter[Tx ProjectionTx, E any] struct {
 	apply    func(ctx context.Context, tx Tx, event E) error
 	truncate TruncateHandler[Tx]
 }
 
 // NewFuncRouter creates a Router that hands every event to apply.
-func NewFuncRouter[Tx ModificationTx, E any](apply func(ctx context.Context, tx Tx, event E) error) *FuncRouter[Tx, E] {
+func NewFuncRouter[Tx ProjectionTx, E any](apply func(ctx context.Context, tx Tx, event E) error) *FuncRouter[Tx, E] {
 	return &FuncRouter[Tx, E]{apply: apply}
 }
 
@@ -97,12 +97,12 @@ func (e AggregateEvent) ProjectorCounter() int64 {
 
 // storeLogReader adapts a GlobalLog to an EventLogReader, reading only the events the dispatch has handlers for.
 // The filters are read from the dispatch on every load rather than captured once, so handlers registered after the projector is built are still subscribed.
-type storeLogReader[Tx ModificationTx] struct {
+type storeLogReader[Tx ProjectionTx] struct {
 	store    GlobalLog
 	dispatch *Dispatch[Tx]
 }
 
-// LoadEvents loads the dispatch's subscribed events from the store's global stream, outside the projector's transaction because the store cannot read inside it.
+// LoadEvents loads the dispatch's subscribed events from the store's global log, outside the projector's transaction because the store cannot read inside it.
 func (s storeLogReader[Tx]) LoadEvents(ctx context.Context, _ Tx, afterCounter int64, limit int) ([]AggregateEvent, error) {
 	return s.store.LoadGlobalEvents(ctx, s.dispatch.EventFilters(), afterCounter, limit)
 }
@@ -112,13 +112,13 @@ func (s storeLogReader[Tx]) MaxCounter(ctx context.Context) (int64, error) {
 	return s.store.MaxGlobalCounter(ctx)
 }
 
-// txStoreLogReader is a storeLogReader for a store that can read inside the projector backend's transactions.
-type txStoreLogReader[Tx ModificationTx] struct {
+// txStoreLogReader is a storeLogReader for a store that can read inside the projection store's transactions.
+type txStoreLogReader[Tx ProjectionTx] struct {
 	storeLogReader[Tx]
 	loader TxGlobalEventLoader[Tx]
 }
 
-// LoadEvents loads the dispatch's subscribed events from the store's global stream inside tx.
+// LoadEvents loads the dispatch's subscribed events from the store's global log inside tx.
 func (s txStoreLogReader[Tx]) LoadEvents(ctx context.Context, tx Tx, afterCounter int64, limit int) ([]AggregateEvent, error) {
 	return s.loader.LoadGlobalEventsTx(ctx, tx, s.dispatch.EventFilters(), afterCounter, limit)
 }

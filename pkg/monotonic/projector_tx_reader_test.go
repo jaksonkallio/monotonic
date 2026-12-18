@@ -19,7 +19,7 @@ func (r txWritingLogReader) LoadEvents(ctx context.Context, tx scoreTx, afterCou
 	return r.sliceLogReader.LoadEvents(ctx, tx, afterCounter, limit)
 }
 
-func TestStreamProjector_HandsReaderItsTx(t *testing.T) {
+func TestLogProjector_HandsReaderItsTx(t *testing.T) {
 	ctx := context.Background()
 	reader := txWritingLogReader{&sliceLogReader{}}
 	reader.add(
@@ -28,9 +28,9 @@ func TestStreamProjector_HandsReaderItsTx(t *testing.T) {
 	)
 	projection := monotonic.NewInMemoryProjection[int]()
 
-	projector, err := monotonic.NewStreamProjector("tx-reads", reader, scoreRouter(), projection, 0)
+	projector, err := monotonic.NewLogProjector("tx-reads", reader, scoreRouter(), projection, 0)
 	if err != nil {
-		t.Fatalf("NewStreamProjector: %v", err)
+		t.Fatalf("NewLogProjector: %v", err)
 	}
 	if err := projector.Drain(ctx); err != nil {
 		t.Fatalf("Drain: %v", err)
@@ -44,7 +44,7 @@ func TestStreamProjector_HandsReaderItsTx(t *testing.T) {
 }
 
 // txLoaderStore is an InMemoryStore that implements TxGlobalEventLoader[Tx], counting which path each load took.
-type txLoaderStore[Tx monotonic.ModificationTx] struct {
+type txLoaderStore[Tx monotonic.ProjectionTx] struct {
 	*monotonic.InMemoryStore
 	poolLoads, txLoads atomic.Int64
 }
@@ -87,7 +87,7 @@ func drainOneEvent(t *testing.T, store monotonic.Store) {
 }
 
 // TestNewProjector_ReadsThroughTxWhenStoreCan covers NewProjector's choice of path, which depends only on the transaction type:
-// through the projector's transaction when the store can read inside the backend's transaction type, and outside it otherwise.
+// through the projector's transaction when the store can read inside the projection store's transaction type, and outside it otherwise.
 func TestNewProjector_ReadsThroughTxWhenStoreCan(t *testing.T) {
 	t.Run("matching transaction type", func(t *testing.T) {
 		store := &txLoaderStore[scoreTx]{InMemoryStore: monotonic.NewInMemoryStore()}
@@ -97,7 +97,7 @@ func TestNewProjector_ReadsThroughTxWhenStoreCan(t *testing.T) {
 		}
 	})
 	t.Run("other transaction type", func(t *testing.T) {
-		// Can read inside some other backend's transactions, but not this projection's, so it must be read outside the transaction.
+		// Can read inside some other projection store's transactions, but not this projection's, so it must be read outside the transaction.
 		store := &txLoaderStore[*monotonic.InMemoryProjectionTx[string]]{InMemoryStore: monotonic.NewInMemoryStore()}
 		drainOneEvent(t, store)
 		if tx, pool := store.txLoads.Load(), store.poolLoads.Load(); tx != 0 || pool == 0 {

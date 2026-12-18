@@ -8,7 +8,7 @@ Projectors export Prometheus metrics. They are registered with `prometheus.Defau
 | `monotonic_projector_updates_total` | counter | `projector`, `status` | `Update` calls, split by `status="success"` or `status="error"`. |
 | `monotonic_projector_applied_events_total` | counter | `projector` | Events dispatched to handlers and committed. |
 
-Every series is labelled by projector name and bound when `NewProjector` or `NewStreamProjector` is called, so all four series exist at zero from startup. That matters because a `rate()` over a series that does not exist yet is empty rather than zero, so an alert written against a projector that has never failed would otherwise be matching nothing at all.
+Every series is labelled by projector name and bound when `NewProjector` or `NewLogProjector` is called, so all four series exist at zero from startup. That matters because a `rate()` over a series that does not exist yet is empty rather than zero, so an alert written against a projector that has never failed would otherwise be matching nothing at all.
 
 ## Freshness is the one to alert on
 
@@ -56,7 +56,7 @@ Read it as throughput, not as lag. Differencing it against the number of events 
 - **Starting position.** A projector built with `WithInitialCounterForward()` skips everything written before its first update, and one built with `WithInitialCounterAt(n)` skips everything at or below `n`. Neither will ever account for that history.
 - **Truncation.** A rebuild replays events the projector has already applied once, and both passes add to the same cumulative counter. After a truncate the counter is ahead of the number of distinct events the projector has ever seen.
 
-For an actual backlog, compare the projector's resume counter against the head of the stream. The counter is in the backend's `projector_state` row, and `Store.MaxGlobalCounter` gives you the head.
+For an actual backlog, compare the projector's cursor against the head of the log. The counter is in the projection store's `projector_state` row, and `Store.MaxGlobalCounter` gives you the head.
 
 What this metric *is* good for alongside the freshness gauge is telling apart the two ways a projector can look quiet. One whose freshness gauge keeps moving while this stays flat is caught up and idle. One where both are flat is stuck.
 

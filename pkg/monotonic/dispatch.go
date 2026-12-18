@@ -5,12 +5,12 @@ import (
 	"errors"
 )
 
-// Handler processes a single event within a store-specific environment Tx (typically a transaction handle) supplied by the ProjectorBackend running the event.
-type Handler[Tx ModificationTx] func(ctx context.Context, tx Tx, event AggregateEvent) error
+// Handler processes a single event within a store-specific environment Tx (typically a transaction handle) supplied by the ProjectionStore running the event.
+type Handler[Tx ProjectionTx] func(ctx context.Context, tx Tx, event AggregateEvent) error
 
 // TruncateHandler clears whatever state the projector's handlers have written (e.g. truncating the implementer's own tables), so the projector can rebuild from the start of the event stream.
 // It runs with the same Tx a Handler would get, inside the same modification transaction.
-type TruncateHandler[Tx ModificationTx] func(ctx context.Context, tx Tx) error
+type TruncateHandler[Tx ProjectionTx] func(ctx context.Context, tx Tx) error
 
 // dispatchKey identifies a registered handler by aggregate type and event type.
 type dispatchKey struct {
@@ -19,13 +19,13 @@ type dispatchKey struct {
 }
 
 // Dispatch routes events to handlers registered per (aggregateType, eventType) tuple.
-type Dispatch[Tx ModificationTx] struct {
+type Dispatch[Tx ProjectionTx] struct {
 	applyHandlers   map[dispatchKey]Handler[Tx]
 	truncateHandler TruncateHandler[Tx]
 }
 
 // NewDispatch creates an empty Dispatch parameterized over Tx.
-func NewDispatch[Tx ModificationTx]() *Dispatch[Tx] {
+func NewDispatch[Tx ProjectionTx]() *Dispatch[Tx] {
 	return &Dispatch[Tx]{applyHandlers: make(map[dispatchKey]Handler[Tx])}
 }
 
@@ -40,7 +40,7 @@ var ErrNoTruncateHandler = errors.New("no truncate handler registered")
 
 // OnTruncate registers the handler that clears the projection.
 // Registering twice overwrites.
-// Registering one is what makes a projector truncatable at all: without it a rewind would replay the stream over a projection that was never cleared, which silently double-counts every accumulating handler.
+// Registering one is what makes a projector truncatable at all: without it a rewind would replay the log over a projection that was never cleared, which silently double-counts every accumulating handler.
 func (d *Dispatch[Tx]) OnTruncate(handler TruncateHandler[Tx]) *Dispatch[Tx] {
 	d.truncateHandler = handler
 	return d
@@ -71,7 +71,7 @@ func (d *Dispatch[Tx]) Apply(ctx context.Context, tx Tx, event AggregateEvent) e
 }
 
 // Truncate runs the registered truncate handler, or returns ErrNoTruncateHandler if there is none.
-// Erroring rather than succeeding silently matters because the caller's next move is to rewind the resume counter, and rewinding over a projection that was never cleared corrupts it.
+// Erroring rather than succeeding silently matters because the caller's next move is to rewind the cursor, and rewinding over a projection that was never cleared corrupts it.
 func (d *Dispatch[Tx]) Truncate(ctx context.Context, tx Tx) error {
 	if d.truncateHandler == nil {
 		return ErrNoTruncateHandler

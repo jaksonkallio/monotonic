@@ -9,23 +9,23 @@ import (
 	"github.com/jaksonkallio/monotonic/pkg/monotonic"
 )
 
-// ProjectorBackend implements monotonic.ProjectorBackend[pgx.Tx] on top of Postgres,
+// ProjectionStore implements monotonic.ProjectionStore[pgx.Tx] on top of Postgres,
 // opening one transaction per Update and committing the handlers' writes
 // atomically with the projector_state advance.
-type ProjectorBackend struct {
+type ProjectionStore struct {
 	pool *pgxpool.Pool
 }
 
-var _ monotonic.ProjectorBackend[pgx.Tx] = (*ProjectorBackend)(nil)
+var _ monotonic.ProjectionStore[pgx.Tx] = (*ProjectionStore)(nil)
 
-// NewProjectorBackend creates a Postgres-backed monotonic.ProjectorBackend[pgx.Tx].
-func NewProjectorBackend(pool *pgxpool.Pool) *ProjectorBackend {
-	return &ProjectorBackend{pool: pool}
+// NewProjectionStore creates a Postgres-backed monotonic.ProjectionStore[pgx.Tx].
+func NewProjectionStore(pool *pgxpool.Pool) *ProjectionStore {
+	return &ProjectionStore{pool: pool}
 }
 
 // Migrate creates the projector_state table if it does not exist.
-// Call once during application startup before constructing any Projector against this backend.
-func (b *ProjectorBackend) Migrate(ctx context.Context) error {
+// Call once during application startup before constructing any Projector against this projection store.
+func (b *ProjectionStore) Migrate(ctx context.Context) error {
 	_, err := b.pool.Exec(ctx, `
 		CREATE TABLE IF NOT EXISTS projector_state (
 			projector_name     TEXT NOT NULL PRIMARY KEY,
@@ -43,9 +43,9 @@ func (b *ProjectorBackend) Migrate(ctx context.Context) error {
 
 // LockStateForModification opens a transaction, ensures a projector_state row exists for name, and locks it FOR UPDATE.
 // The caller owns the returned transaction and must end it.
-func (b *ProjectorBackend) LockStateForModification(ctx context.Context, name string, initialGlobalCounter int64) (pgx.Tx, monotonic.ProjectorStateSnapshot, error) {
-	// Make sure there's a projector state row for this projector, inserting with initialGlobalCounter if missing.
-	if err := b.ensureState(ctx, name, initialGlobalCounter); err != nil {
+func (b *ProjectionStore) LockStateForModification(ctx context.Context, name string, initialCursor int64) (pgx.Tx, monotonic.ProjectorStateSnapshot, error) {
+	// Make sure there's a projector state row for this projector, inserting with initialCursor if missing.
+	if err := b.ensureState(ctx, name, initialCursor); err != nil {
 		return nil, monotonic.ProjectorStateSnapshot{}, err
 	}
 
@@ -64,13 +64,13 @@ func (b *ProjectorBackend) LockStateForModification(ctx context.Context, name st
 	return tx, snapshot, nil
 }
 
-// ensureState creates name's state row if it does not exist yet, which is the one moment initialGlobalCounter applies.
-func (b *ProjectorBackend) ensureState(ctx context.Context, name string, initialGlobalCounter int64) error {
+// ensureState creates name's state row if it does not exist yet, which is the one moment initialCursor applies.
+func (b *ProjectionStore) ensureState(ctx context.Context, name string, initialCursor int64) error {
 	if _, err := b.pool.Exec(ctx, `
 		INSERT INTO projector_state (projector_name, global_counter)
 		VALUES ($1, $2)
 		ON CONFLICT (projector_name) DO NOTHING
-	`, name, initialGlobalCounter); err != nil {
+	`, name, initialCursor); err != nil {
 		return fmt.Errorf("ensure projector_state row for %q: %w", name, err)
 	}
 	return nil
@@ -91,18 +91,18 @@ func lockExistingState(ctx context.Context, tx pgx.Tx, name string) (monotonic.P
 	}
 
 	return monotonic.ProjectorStateSnapshot{
-		GlobalCounter:     globalCounter,
+		Cursor:            globalCounter,
 		TruncateRequested: truncateRequested,
 	}, nil
 }
 
-// CommitTruncatedStateFromModification rewinds name to resetToGlobalCounter, clears its truncate request, and commits the transaction along with the truncate handler's writes.
-func (b *ProjectorBackend) CommitTruncatedStateFromModification(ctx context.Context, tx pgx.Tx, name string, resetToGlobalCounter int64) error {
+// CommitTruncatedStateFromModification rewinds name to resetToCursor, clears its truncate request, and commits the transaction along with the truncate handler's writes.
+func (b *ProjectionStore) CommitTruncatedStateFromModification(ctx context.Context, tx pgx.Tx, name string, resetToCursor int64) error {
 	if _, err := tx.Exec(ctx, `
 		UPDATE projector_state
 		SET global_counter = $2, truncate_requested = false, updated_at = now()
 		WHERE projector_name = $1
-	`, name, resetToGlobalCounter); err != nil {
+	`, name, resetToCursor); err != nil {
 		return fmt.Errorf("reset projector_state for %q: %w", name, err)
 	}
 
@@ -113,15 +113,15 @@ func (b *ProjectorBackend) CommitTruncatedStateFromModification(ctx context.Cont
 	return nil
 }
 
-// CommitAdvancedStateFromModification advances name's resume counter and commits the transaction
+// CommitAdvancedStateFromModification advances name's cursor and commits the transaction
 // along with the handlers' writes. truncate_requested is left alone so a request that arrived
 // mid-batch is still serviced by the next Update.
-func (b *ProjectorBackend) CommitAdvancedStateFromModification(ctx context.Context, tx pgx.Tx, name string, advancedToGlobalCounter int64) error {
+func (b *ProjectionStore) CommitAdvancedStateFromModification(ctx context.Context, tx pgx.Tx, name string, advancedToCursor int64) error {
 	if _, err := tx.Exec(ctx, `
 		UPDATE projector_state
 		SET global_counter = $2, updated_at = now()
 		WHERE projector_name = $1
-	`, name, advancedToGlobalCounter); err != nil {
+	`, name, advancedToCursor); err != nil {
 		return fmt.Errorf("advance projector_state for %q: %w", name, err)
 	}
 
@@ -132,10 +132,10 @@ func (b *ProjectorBackend) CommitAdvancedStateFromModification(ctx context.Conte
 	return nil
 }
 
-// EnqueueTruncate asks name to rebuild from the start of the event stream on its next Update.
+// EnqueueTruncate asks name to rebuild from the start of the log on its next Update.
 // It does not take the modification lock, so it returns as soon as the flag is set rather than
 // blocking behind an in-flight batch.
-func (b *ProjectorBackend) EnqueueTruncate(ctx context.Context, name string) error {
+func (b *ProjectionStore) EnqueueTruncate(ctx context.Context, name string) error {
 	// A projector that has never run has no row yet, and a bare UPDATE would silently do nothing.
 	if _, err := b.pool.Exec(ctx, `
 		INSERT INTO projector_state (projector_name, global_counter, truncate_requested)
