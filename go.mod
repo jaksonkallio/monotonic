@@ -3,7 +3,7 @@ module github.com/jaksonkallio/monotonic
 go 1.26.0
 
 require (
-	github.com/jackc/pgx/v5 v5.8.0
+	github.com/jackc/pgx/v5 v5.9.2
 	github.com/prometheus/client_golang v1.25.0
 	golang.org/x/sync v0.23.0
 )
